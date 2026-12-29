@@ -73,9 +73,9 @@ class RootDaemonManager(private val context: Context) {
         } else {
             "พบ ${tried.joinToString()} แต่ไม่ได้รับสิทธิ์ uid=0 (build=${Build.TYPE})"
         }
-        return RootProbeResult(false, "", SuMode.NONE, Build.TYPE, detail).also {
-            cachedProbe = it
-        }
+        // Do not cache negative result so boot-time retries can succeed once su is ready
+        cachedProbe = null
+        return RootProbeResult(false, "", SuMode.NONE, Build.TYPE, detail)
     }
 
     fun isRootAvailable(): Boolean = probeRoot().available
@@ -124,6 +124,24 @@ class RootDaemonManager(private val context: Context) {
         runAsRoot(probe, script)
     }
 
+    /**
+     * Triggers BluetoothHidHost.connect() as uid=0 for any bonded LG Magic Remote so it
+     * automatically reconnects after TV box boot or sleep without opening Bluetooth Settings.
+     */
+    fun connectBondedLgRemotes(resetIfStuck: Boolean = false): Result<String> {
+        val probe = cachedProbe ?: probeRoot()
+        if (!probe.available) {
+            return Result.failure(IllegalStateException(probe.details))
+        }
+        val apkPath = context.applicationInfo.sourceDir
+        if (apkPath.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("APK sourceDir unavailable"))
+        }
+        val flag = if (resetIfStuck) " --reset-stuck" else ""
+        val script = "CLASSPATH=\"$apkPath\" app_process /system/bin com.lgmagic.pointer.RootBtConnector$flag"
+        return runAsRootWithOutput(probe, script)
+    }
+
     fun buildAdbLaunchCommand(settings: PointerSettings): String {
         val binPath = getDaemonBinaryFile().absolutePath
         val args = buildDaemonArgs(settings)
@@ -170,6 +188,10 @@ class RootDaemonManager(private val context: Context) {
     }
 
     private fun runAsRoot(probe: RootProbeResult, script: String): Result<Unit> {
+        return runAsRootWithOutput(probe, script).map { }
+    }
+
+    private fun runAsRootWithOutput(probe: RootProbeResult, script: String): Result<String> {
         return try {
             val proc = when (probe.mode) {
                 SuMode.DASH_C -> ProcessBuilder(probe.suPath, "-c", script)
@@ -186,10 +208,10 @@ class RootDaemonManager(private val context: Context) {
                     }
                 SuMode.NONE -> return Result.failure(IllegalStateException("No root mode"))
             }
-            val output = proc.inputStream.bufferedReader().readText()
+            val output = proc.inputStream.bufferedReader().readText().trim()
             val code = proc.waitFor()
             if (code == 0) {
-                Result.success(Unit)
+                Result.success(output)
             } else {
                 Result.failure(RuntimeException("su exit=$code: $output"))
             }

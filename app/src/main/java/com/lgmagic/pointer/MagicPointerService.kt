@@ -5,24 +5,32 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -31,6 +39,7 @@ import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MagicPointerService : Service() {
 
@@ -38,16 +47,54 @@ class MagicPointerService : Service() {
     private lateinit var prefs: PreferencesManager
     private lateinit var rootManager: RootDaemonManager
     private var ipcJob: Job? = null
+    private var btAutoConnectJob: Job? = null
+    private val btReconnectSignal = Channel<Unit>(Channel.CONFLATED)
+    private val forceBtReset = AtomicBoolean(false)
+    private var receiverRegistered = false
 
     @Volatile
     private var activeWriter: PrintWriter? = null
     private val pendingCommands = LinkedBlockingQueue<String>()
+
+    private val systemEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (state == BluetoothAdapter.STATE_ON) {
+                        Log.i(TAG, "Bluetooth turned ON; triggering LG Magic Remote reconnect")
+                        triggerBluetoothReconnect(forceReset = false)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    Log.i(TAG, "Screen turned ON; triggering LG Magic Remote reconnect")
+                    triggerBluetoothReconnect(forceReset = false)
+                }
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    Log.i(TAG, "ACL disconnected; triggering LG Magic Remote reconnect")
+                    triggerBluetoothReconnect(forceReset = false)
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         prefs = PreferencesManager(this)
         rootManager = RootDaemonManager(this)
         createNotificationChannel()
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            systemEventReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        receiverRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -59,6 +106,9 @@ class MagicPointerService : Service() {
             ACTION_COMMAND -> {
                 val cmd = intent.getStringExtra(EXTRA_CMD)
                 if (!cmd.isNullOrBlank()) {
+                    if (cmd.trim().equals("CMD rescan", ignoreCase = true)) {
+                        triggerBluetoothReconnect(forceReset = true)
+                    }
                     sendCommandAsync(cmd)
                 }
                 return START_STICKY
@@ -72,11 +122,21 @@ class MagicPointerService : Service() {
         startForegroundCompat("กำลังเชื่อมต่อ LG Magic Remote...")
         if (ipcJob == null || ipcJob?.isActive != true) {
             ipcJob = scope.launch { runDaemonSupervisor() }
+        } else if (!_statusFlow.value.connected) {
+            triggerBluetoothReconnect(forceReset = false)
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(systemEventReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
+        }
+        btAutoConnectJob?.cancel()
         ipcJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -85,6 +145,7 @@ class MagicPointerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopServiceAndDaemon() {
+        btAutoConnectJob?.cancel()
         ipcJob?.cancel()
         scope.launch {
             sendCommandDirect("CMD quit")
@@ -99,10 +160,73 @@ class MagicPointerService : Service() {
         }
     }
 
+    private fun triggerBluetoothReconnect(forceReset: Boolean) {
+        if (forceReset) {
+            forceBtReset.set(true)
+        }
+        btReconnectSignal.trySend(Unit)
+    }
+
+    private suspend fun runBluetoothAutoConnectLoop() {
+        var attempt = 0
+        var lastAttemptMs = 0L
+        delay(1000L)
+
+        while (scope.isActive) {
+            if (_statusFlow.value.connected) {
+                attempt = 0
+                withTimeoutOrNull(5000L) { btReconnectSignal.receive() }
+                continue
+            }
+
+            val since = SystemClock.elapsedRealtime() - lastAttemptMs
+            if (lastAttemptMs > 0L && since < 2500L) {
+                delay(2500L - since)
+            }
+            if (_statusFlow.value.connected) continue
+
+            val resetStuck = forceBtReset.getAndSet(false) || (attempt > 0 && attempt % 4 == 0)
+            lastAttemptMs = SystemClock.elapsedRealtime()
+            val res = rootManager.connectBondedLgRemotes(resetIfStuck = resetStuck)
+            attempt++
+
+            val output = res.getOrElse { e ->
+                Log.w(TAG, "BT auto-connect failed (attempt=$attempt, reset=$resetStuck): ${e.message}")
+                ""
+            }
+            if (res.isSuccess) {
+                Log.i(TAG, "BT auto-connect (attempt=$attempt, reset=$resetStuck): $output")
+            }
+
+            val waitMs = when {
+                output.contains("NO_BONDED_LG_REMOTE") -> 30000L
+                output.contains("BT_OFF") -> 5000L
+                attempt <= 3 -> 6000L
+                else -> 15000L
+            }
+            withTimeoutOrNull(waitMs) { btReconnectSignal.receive() }
+        }
+    }
+
     private suspend fun runDaemonSupervisor() {
         val settings = prefs.load()
-        val alreadyRunning = canConnectLoopback()
-        val probe = rootManager.probeRoot()
+        var alreadyRunning = canConnectLoopback()
+        var probe = rootManager.probeRoot()
+
+        if (!alreadyRunning && !probe.available) {
+            for (retry in 1..9) {
+                if (!scope.isActive) return
+                if (retry == 1) {
+                    updateNotification("กำลังรอสิทธิ์ Root...")
+                }
+                Log.w(TAG, "Root probe failed at boot, retry $retry/9: ${probe.details}")
+                delay(2000L)
+                alreadyRunning = canConnectLoopback()
+                probe = rootManager.probeRoot()
+                if (alreadyRunning || probe.available) break
+            }
+        }
+
         val hasRoot = probe.available
 
         if (!alreadyRunning && !hasRoot) {
@@ -119,18 +243,33 @@ class MagicPointerService : Service() {
 
         // Launch daemon via su if it isn't already running (e.g. via adb root)
         if (!alreadyRunning) {
-            val startRes = rootManager.startDaemon(settings)
-            delay(400)
-            if (startRes.isFailure && !canConnectLoopback()) {
-                val msg = startRes.exceptionOrNull()?.message ?: "ไม่สามารถเริ่ม daemon ได้"
+            var lastStartErr: String? = null
+            var started = false
+            for (attempt in 1..3) {
+                if (!scope.isActive) return
+                val startRes = rootManager.startDaemon(settings)
+                delay(400)
+                if (startRes.isSuccess || canConnectLoopback()) {
+                    started = true
+                    break
+                }
+                lastStartErr = startRes.exceptionOrNull()?.message ?: "ไม่สามารถเริ่ม daemon ได้"
+                Log.w(TAG, "Daemon start attempt $attempt/3 failed: $lastStartErr")
+                if (attempt < 3) delay(1000L)
+            }
+            if (!started) {
                 _statusFlow.value = DaemonStatus(
                     daemonRunning = false,
                     rootAvailable = true,
-                    error = msg
+                    error = lastStartErr ?: "ไม่สามารถเริ่ม daemon ได้"
                 )
                 updateNotification("เริ่ม daemon ไม่สำเร็จ")
                 return
             }
+        }
+
+        if (hasRoot && btAutoConnectJob?.isActive != true) {
+            btAutoConnectJob = scope.launch { runBluetoothAutoConnectLoop() }
         }
 
         while (scope.isActive) {
@@ -162,10 +301,14 @@ class MagicPointerService : Service() {
 
                     val st = _statusFlow.value
                     if (lastNotifConnected != st.connected) {
+                        val wasConnected = lastNotifConnected == true
                         lastNotifConnected = st.connected
                         if (st.connected) {
                             updateNotification("เชื่อมต่อแล้ว: ${st.deviceName} (แบต ${st.battery}%)")
                         } else {
+                            if (wasConnected) {
+                                triggerBluetoothReconnect(forceReset = false)
+                            }
                             updateNotification("รอการเชื่อมต่อ LG Magic Remote ผ่าน Bluetooth...")
                         }
                     }
