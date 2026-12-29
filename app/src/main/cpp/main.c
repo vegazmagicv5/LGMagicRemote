@@ -116,6 +116,7 @@ typedef struct {
     int                  relay_pending_dx;
     int                  relay_pending_dy;
     uint64_t             relay_last_move_ms;
+    uint64_t             relay_last_dpad_ms;
 } daemon_state_t;
 
 static void send_line(int fd, const char *line) {
@@ -613,6 +614,23 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
     }
 
     /* Relay mode: never emit /dev/uinput events; forward cursor and buttons over IPC */
+    uint16_t rbtn = effective_btn;
+    if (input_now || (rbtn == LG_BTN_WHEEL_CLICK && ds->am.left_click_held)) {
+        rbtn = LG_BTN_NONE;
+    }
+    if (rbtn == LG_BTN_UP || rbtn == LG_BTN_DOWN ||
+        rbtn == LG_BTN_LEFT || rbtn == LG_BTN_RIGHT) {
+        ds->relay_last_dpad_ms = t;
+    }
+
+    /* In webOS relay mode, wake cursor on gentle remote movement (no hard shake needed) */
+    if (!ds->am.pointer_mode &&
+        rbtn == LG_BTN_NONE &&
+        ds->am.last_omega_dps >= 45.0f &&
+        (t - ds->relay_last_dpad_ms >= 350)) {
+        airmouse_set_pointer_mode(&ds->am, true);
+    }
+
     if (out.dx != 0 || out.dy != 0) {
         ds->relay_pending_dx += out.dx;
         ds->relay_pending_dy += out.dy;
@@ -631,10 +649,6 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
         emit_relay_button(ds, (out.wheel_key_pulse == KEY_UP) ? LG_BTN_UP : LG_BTN_DOWN);
     }
 
-    uint16_t rbtn = effective_btn;
-    if (input_now || (rbtn == LG_BTN_WHEEL_CLICK && ds->am.left_click_held)) {
-        rbtn = LG_BTN_NONE;
-    }
     if (rbtn != ds->relay_active_btn) {
         ds->relay_active_btn = rbtn;
         if (rbtn != LG_BTN_NONE) {

@@ -621,6 +621,8 @@ class MagicPointerService : Service() {
             updateNotification("โหมดทีวี LG webOS (${s.webOsTvName.ifBlank { s.webOsTvIp }})")
             webOsClient.openHome()
             webOsClient.showToast("ควบคุมทีวี LG webOS (กดปลั๊กไฟเพื่อกลับ X96)")
+            delay(400L)
+            webOsClient.sendMove(2, 0, 0)
         } else {
             webOsClient.setRelayModeFlag(false)
             val st = _statusFlow.value

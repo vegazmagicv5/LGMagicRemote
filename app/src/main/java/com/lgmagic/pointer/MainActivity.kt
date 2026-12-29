@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swInvertY: SwitchCompat
     private lateinit var swInvertWheel: SwitchCompat
     private lateinit var swSwapAxes: SwitchCompat
+    private lateinit var btnResetPointerDefaults: Button
 
     private var isDaemonRunning = false
     private var latestDevices: List<HidrawDeviceItem> = emptyList()
@@ -131,6 +132,7 @@ class MainActivity : AppCompatActivity() {
         swInvertY = findViewById(R.id.swInvertY)
         swInvertWheel = findViewById(R.id.swInvertWheel)
         swSwapAxes = findViewById(R.id.swSwapAxes)
+        btnResetPointerDefaults = findViewById(R.id.btnResetPointerDefaults)
     }
 
     private fun setupControls() {
@@ -273,6 +275,33 @@ class MainActivity : AppCompatActivity() {
         swSwapAxes.setOnCheckedChangeListener { _, checked ->
             settings = prefs.load().copy(swapAxes = checked)
             saveAndPushSettings()
+        }
+
+        btnResetPointerDefaults.setOnClickListener {
+            settings = prefs.load().copy(
+                sensitivityX = 1400,
+                sensitivityY = 1400,
+                shakeThreshold = 260,
+                deadzoneTenths = 7,
+                autoHideSec = 6,
+                alwaysPointer = false,
+                invertX = false,
+                invertY = false,
+                invertWheel = false,
+                swapAxes = false
+            )
+            seekSensX.progress = ((settings.sensitivityX - 400) / 100).coerceIn(0, 26)
+            seekSensY.progress = ((settings.sensitivityY - 400) / 100).coerceIn(0, 26)
+            seekShake.progress = ((settings.shakeThreshold - 100) / 20).coerceIn(0, 20)
+            seekDeadzone.progress = settings.deadzoneTenths.coerceIn(0, 50)
+            updateSliderLabels()
+            swAlwaysPointer.isChecked = false
+            swInvertX.isChecked = false
+            swInvertY.isChecked = false
+            swInvertWheel.isChecked = false
+            swSwapAxes.isChecked = false
+            saveAndPushSettings()
+            Toast.makeText(this, "รีเซ็ตค่าเมาส์แนะนำแล้ว (1400 / 0.7 / ไม่สลับแกน)", Toast.LENGTH_SHORT).show()
         }
     }
 
