@@ -76,10 +76,10 @@ data class HidrawDeviceItem(
 )
 
 data class PointerSettings(
-    val sensitivityX: Int = 1400,
-    val sensitivityY: Int = 1400,
-    val shakeThreshold: Int = 260,
-    val deadzoneTenths: Int = 7, // 0.7 deg/s
+    val sensitivityX: Int = 1500,
+    val sensitivityY: Int = 1500,
+    val shakeThreshold: Int = 220,
+    val deadzoneTenths: Int = 4, // 0.4 deg/s
     val autoHideSec: Int = 6,
     val alwaysPointer: Boolean = false,
     val invertX: Boolean = false,

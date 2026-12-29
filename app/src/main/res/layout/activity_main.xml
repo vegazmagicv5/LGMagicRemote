@@ -586,7 +586,7 @@
                         android:layout_marginTop="10dp"
                         android:background="@drawable/bg_button_tv"
                         android:focusable="true"
-                        android:text="รีเซ็ตค่าเมาส์แนะนำ (1400 / 0.7 / ไม่สลับแกน)"
+                        android:text="รีเซ็ตค่าเมาส์แนะนำแบบ webOS (1500 / 0.4 / ไม่สลับแกน)"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />

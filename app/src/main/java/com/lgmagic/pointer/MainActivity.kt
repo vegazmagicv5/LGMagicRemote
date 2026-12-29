@@ -279,10 +279,10 @@ class MainActivity : AppCompatActivity() {
 
         btnResetPointerDefaults.setOnClickListener {
             settings = prefs.load().copy(
-                sensitivityX = 1400,
-                sensitivityY = 1400,
-                shakeThreshold = 260,
-                deadzoneTenths = 7,
+                sensitivityX = 1500,
+                sensitivityY = 1500,
+                shakeThreshold = 220,
+                deadzoneTenths = 4,
                 autoHideSec = 6,
                 alwaysPointer = false,
                 invertX = false,
@@ -301,7 +301,7 @@ class MainActivity : AppCompatActivity() {
             swInvertWheel.isChecked = false
             swSwapAxes.isChecked = false
             saveAndPushSettings()
-            Toast.makeText(this, "รีเซ็ตค่าเมาส์แนะนำแล้ว (1400 / 0.7 / ไม่สลับแกน)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "ตั้งค่าเมาส์แนะนำแบบ webOS แล้ว (1500 / 0.4 / ไม่สลับแกน)", Toast.LENGTH_SHORT).show()
         }
     }
 

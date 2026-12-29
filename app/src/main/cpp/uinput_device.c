@@ -146,10 +146,35 @@ void uinput_mouse_move(uinput_ctx_t *ctx, int dx, int dy, int wheel) {
     if (!ctx || ctx->mouse_fd < 0) return;
     if (dx == 0 && dy == 0 && wheel == 0) return;
 
-    if (dx != 0)    emit_event(ctx->mouse_fd, EV_REL, REL_X, dx);
-    if (dy != 0)    emit_event(ctx->mouse_fd, EV_REL, REL_Y, dy);
-    if (wheel != 0) emit_event(ctx->mouse_fd, EV_REL, REL_WHEEL, wheel);
-    emit_event(ctx->mouse_fd, EV_SYN, SYN_REPORT, 0);
+    struct input_event evs[4];
+    int n = 0;
+    memset(evs, 0, sizeof(evs));
+
+    if (dx != 0) {
+        evs[n].type = EV_REL;
+        evs[n].code = REL_X;
+        evs[n].value = dx;
+        n++;
+    }
+    if (dy != 0) {
+        evs[n].type = EV_REL;
+        evs[n].code = REL_Y;
+        evs[n].value = dy;
+        n++;
+    }
+    if (wheel != 0) {
+        evs[n].type = EV_REL;
+        evs[n].code = REL_WHEEL;
+        evs[n].value = wheel;
+        n++;
+    }
+    evs[n].type = EV_SYN;
+    evs[n].code = SYN_REPORT;
+    evs[n].value = 0;
+    n++;
+
+    ssize_t unused = write(ctx->mouse_fd, evs, (size_t)n * sizeof(evs[0]));
+    (void)unused;
 }
 
 void uinput_mouse_button(uinput_ctx_t *ctx, uint16_t btn_code, bool down) {

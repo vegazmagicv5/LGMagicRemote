@@ -6,10 +6,10 @@ class PreferencesManager(context: Context) {
     private val prefs = context.getSharedPreferences("lg_magic_pointer_prefs", Context.MODE_PRIVATE)
 
     fun load(): PointerSettings = PointerSettings(
-        sensitivityX = prefs.getInt(KEY_SENS_X, 1400),
-        sensitivityY = prefs.getInt(KEY_SENS_Y, 1400),
-        shakeThreshold = prefs.getInt(KEY_SHAKE, 260),
-        deadzoneTenths = prefs.getInt(KEY_DEADZONE, 7),
+        sensitivityX = prefs.getInt(KEY_SENS_X, 1500),
+        sensitivityY = prefs.getInt(KEY_SENS_Y, 1500),
+        shakeThreshold = prefs.getInt(KEY_SHAKE, 220),
+        deadzoneTenths = prefs.getInt(KEY_DEADZONE, 4),
         autoHideSec = prefs.getInt(KEY_AUTO_HIDE, 6),
         alwaysPointer = prefs.getBoolean(KEY_ALWAYS_POINTER, false),
         invertX = prefs.getBoolean(KEY_INVERT_X, false),

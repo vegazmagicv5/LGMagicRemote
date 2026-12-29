@@ -415,9 +415,9 @@ static void test_parse_scd_mr22n_rot90(void) {
 static void test_one_euro_smoothstep_and_accel(void) {
     airmouse_config_t cfg;
     airmouse_config_default(&cfg);
-    assert(fabsf(cfg.sensitivity_x - 1400.0f) < 1e-4f);
-    assert(fabsf(cfg.sensitivity_y - 1400.0f) < 1e-4f);
-    assert(fabsf(cfg.deadzone_dps - 0.7f) < 1e-4f);
+    assert(fabsf(cfg.sensitivity_x - 1500.0f) < 1e-4f);
+    assert(fabsf(cfg.sensitivity_y - 1500.0f) < 1e-4f);
+    assert(fabsf(cfg.deadzone_dps - 0.4f) < 1e-4f);
 
     airmouse_state_t st;
     airmouse_init(&st, &cfg);
@@ -427,8 +427,8 @@ static void test_one_euro_smoothstep_and_accel(void) {
     rep.stream_state = LG_STREAM_STATE_MOTION;
     rep.accel_z = 8192;
 
-    /* 1. Below deadzone (< 0.7 deg/s): gyro_z = -8 (~0.49 deg/s) -> 0 pixels */
-    rep.gyro_z = -8;
+    /* 1. Below deadzone (< 0.4 deg/s): gyro_z = -5 (~0.30 deg/s) -> 0 pixels */
+    rep.gyro_z = -5;
     airmouse_output_t out;
     int sub_dx = 0, sub_dy = 0;
     for (int i = 0; i < 30; i++) {
@@ -438,9 +438,9 @@ static void test_one_euro_smoothstep_and_accel(void) {
     }
     assert(sub_dx == 0 && sub_dy == 0);
 
-    /* 2. Inside smoothstep ramp (0.7..2.0 deg/s): gyro_z = -25 (~1.53 deg/s) -> smooth non-zero */
+    /* 2. Inside smoothstep ramp (0.4..1.6 deg/s): gyro_z = -20 (~1.22 deg/s) -> smooth non-zero */
     airmouse_init(&st, &cfg);
-    rep.gyro_z = -25;
+    rep.gyro_z = -20;
     int ramp_dx = 0;
     for (int i = 0; i < 30; i++) {
         airmouse_process(&st, &rep, &out);
@@ -448,7 +448,7 @@ static void test_one_euro_smoothstep_and_accel(void) {
     }
     assert(ramp_dx > 0);
 
-    /* 3. Acceleration curve: fast (~2.0 rad/s) yields higher px/rad than slow (~0.10 rad/s) */
+    /* 3. Acceleration curve: fast (~2.2 rad/s) yields higher px/rad than slow (~0.10 rad/s) */
     airmouse_init(&st, &cfg);
     rep.gyro_z = -94; /* ~0.100 rad/s */
     int slow_dx = 0;
@@ -460,17 +460,17 @@ static void test_one_euro_smoothstep_and_accel(void) {
     float slow_px_per_rad = (float)slow_dx / slow_rad;
 
     airmouse_init(&st, &cfg);
-    rep.gyro_z = -1877; /* ~2.000 rad/s */
+    rep.gyro_z = -2065; /* ~2.200 rad/s */
     int fast_dx = 0;
     for (int i = 0; i < 60; i++) {
         airmouse_process(&st, &rep, &out);
         fast_dx += out.dx;
     }
-    float fast_rad = 60.0f * st.cal.sample_dt * (1877.0f * st.cal.gyro_matrix[8]);
+    float fast_rad = 60.0f * st.cal.sample_dt * (2065.0f * st.cal.gyro_matrix[8]);
     float fast_px_per_rad = (float)fast_dx / fast_rad;
 
     assert(slow_dx > 0 && fast_dx > 0);
-    assert(fast_px_per_rad > slow_px_per_rad * 1.4f);
+    assert(fast_px_per_rad > slow_px_per_rad * 1.25f);
 
     printf("[PASS] test_one_euro_smoothstep_and_accel (slow=%.1f px/rad, fast=%.1f px/rad)\n",
            slow_px_per_rad, fast_px_per_rad);

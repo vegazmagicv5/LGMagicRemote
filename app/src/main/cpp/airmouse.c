@@ -17,10 +17,10 @@
 static const float RAD_TO_DEG = (float)(180.0 / M_PI);
 static const float GRAVITY_MS2 = 9.80665f;
 
-static const float ONE_EURO_MIN_CUTOFF = 1.8f;
-static const float ONE_EURO_BETA = 0.06f;
-static const float ONE_EURO_D_CUTOFF = 1.0f;
-static const float DEADZONE_RAMP_WIDTH_DPS = 1.3f;
+static const float ONE_EURO_MIN_CUTOFF = 3.5f;
+static const float ONE_EURO_BETA = 0.025f;
+static const float ONE_EURO_D_CUTOFF = 1.5f;
+static const float DEADZONE_RAMP_WIDTH_DPS = 1.2f;
 
 static float clampf_01(float v) {
     if (v < 0.0f) return 0.0f;
@@ -93,10 +93,10 @@ static float vec3_dot(const float a[3], const float b[3]) {
 
 void airmouse_config_default(airmouse_config_t *cfg) {
     if (!cfg) return;
-    cfg->sensitivity_x   = 1400.0f;
-    cfg->sensitivity_y   = 1400.0f;
-    cfg->shake_threshold = 260.0f;
-    cfg->deadzone_dps    = 0.7f;
+    cfg->sensitivity_x   = 1500.0f;
+    cfg->sensitivity_y   = 1500.0f;
+    cfg->shake_threshold = 220.0f;
+    cfg->deadzone_dps    = 0.4f;
     cfg->auto_hide_sec   = 6.0f;
     cfg->always_pointer  = false;
     cfg->invert_x        = false;
@@ -420,8 +420,10 @@ void airmouse_process(airmouse_state_t *st, const lg_motion_report_t *rep, airmo
                 }
             }
 
-            /* Soft precision / acceleration curve */
-            float gain = 0.70f + 0.65f * clampf_01((speed_rad - 0.15f) / 1.8f);
+            /* Gentle smoothstep precision/acceleration curve (avoids double-accel with Android InputFlinger) */
+            float accel_t = clampf_01((speed_rad - 0.12f) / 2.2f);
+            float accel_s = accel_t * accel_t * (3.0f - 2.0f * accel_t);
+            float gain = 0.85f + 0.35f * accel_s;
 
             /* Slight damping while clicking left mouse button to prevent click-slip */
             float click_damp = st->left_click_held ? 0.45f : 1.0f;
@@ -433,8 +435,8 @@ void airmouse_process(airmouse_state_t *st, const lg_motion_report_t *rep, airmo
             st->accum_x += px_dx;
             st->accum_y += px_dy;
 
-            int emit_x = (int)truncf(st->accum_x);
-            int emit_y = (int)truncf(st->accum_y);
+            int emit_x = (int)lroundf(st->accum_x);
+            int emit_y = (int)lroundf(st->accum_y);
             st->accum_x -= (float)emit_x;
             st->accum_y -= (float)emit_y;
 
