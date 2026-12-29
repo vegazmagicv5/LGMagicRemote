@@ -42,6 +42,7 @@ object RootBtConnector {
         }, TIMEOUT_MS)
 
         try {
+            val initErr = ensureBluetoothFrameworkInitialized()
             val systemContext = obtainSystemContext()
             if (systemContext == null) {
                 println("ERR:NO_SYSTEM_CONTEXT")
@@ -50,7 +51,7 @@ object RootBtConnector {
 
             val adapter = obtainBluetoothAdapter(systemContext)
             if (adapter == null) {
-                println("ERR:NO_BT_ADAPTER")
+                println("ERR:NO_BT_ADAPTER:${initErr ?: "null"}")
                 exitProcess(1)
             }
 
@@ -98,6 +99,23 @@ object RootBtConnector {
         } catch (t: Throwable) {
             println("ERR:${t.javaClass.simpleName}:${t.message}")
             exitProcess(1)
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun ensureBluetoothFrameworkInitialized(): String? {
+        return try {
+            val bfiClass = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
+            val getMgr = bfiClass.getMethod("getBluetoothServiceManager")
+            if (getMgr.invoke(null) == null) {
+                val bsmClass = Class.forName("android.os.BluetoothServiceManager")
+                val bsm = bsmClass.getConstructor().newInstance()
+                val setMgr = bfiClass.getMethod("setBluetoothServiceManager", bsmClass)
+                setMgr.invoke(null, bsm)
+            }
+            null
+        } catch (t: Throwable) {
+            "${t.javaClass.simpleName}:${t.cause?.message ?: t.message}"
         }
     }
 

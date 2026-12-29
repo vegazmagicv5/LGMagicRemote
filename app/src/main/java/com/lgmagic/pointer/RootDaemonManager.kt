@@ -138,7 +138,7 @@ class RootDaemonManager(private val context: Context) {
             return Result.failure(IllegalStateException("APK sourceDir unavailable"))
         }
         val flag = if (resetIfStuck) " --reset-stuck" else ""
-        val script = "CLASSPATH=\"$apkPath\" app_process /system/bin com.lgmagic.pointer.RootBtConnector$flag"
+        val script = "CLASSPATH=\"$apkPath\" /system/bin/app_process /system/bin com.lgmagic.pointer.RootBtConnector$flag"
         return runAsRootWithOutput(probe, script)
     }
 
