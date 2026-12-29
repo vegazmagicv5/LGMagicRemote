@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LG Magic Pointer</string>
+    <string name="app_subtitle">ควบคุมเมาส์ Android TV (X96 M200) ด้วย LG Magic Remote</string>
+    <string name="pairing_hint">วิธีจับคู่รีโมท: กดปุ่ม Home + Back ค้าง 5 วินาทีจนไฟกะพริบ → กดปุ่ม "เปิดตั้งค่า Bluetooth" → กดปุ่มล้อเลื่อน (OK) แล้วเลือก LGE MR2x</string>
+</resources>
