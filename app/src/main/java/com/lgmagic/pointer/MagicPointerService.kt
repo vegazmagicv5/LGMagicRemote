@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -61,6 +62,9 @@ class MagicPointerService : Service() {
 
     @Volatile
     private var desiredRelayMode: Boolean = false
+
+    @Volatile
+    private var lastTvPowerOffSyncMs: Long = 0L
     private var receiverRegistered = false
 
     @Volatile
@@ -78,8 +82,18 @@ class MagicPointerService : Service() {
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    Log.i(TAG, "Screen turned ON; triggering LG Magic Remote reconnect")
+                    Log.i(TAG, "Screen turned ON; triggering LG Magic Remote reconnect & TV wake sync")
                     triggerBluetoothReconnect(forceReset = false)
+                    scope.launch { handleX96WakeSync() }
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    Log.i(TAG, "Screen turned OFF; syncing LG TV power off if on X96 HDMI")
+                    scope.launch { handleX96PowerOffSync("ACTION_SCREEN_OFF", isShutdown = false) }
+                }
+                Intent.ACTION_SHUTDOWN,
+                "android.intent.action.QUICKBOOT_POWEROFF" -> {
+                    Log.i(TAG, "Device shutting down (${intent.action}); syncing LG TV power off")
+                    scope.launch { handleX96PowerOffSync(intent.action ?: "SHUTDOWN", isShutdown = true) }
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     Log.i(TAG, "ACL disconnected; triggering LG Magic Remote reconnect")
@@ -129,6 +143,9 @@ class MagicPointerService : Service() {
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SHUTDOWN)
+            addAction("android.intent.action.QUICKBOOT_POWEROFF")
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         ContextCompat.registerReceiver(
@@ -737,6 +754,71 @@ class MagicPointerService : Service() {
         } else {
             webOsClient.setLastError("ทีวียังไม่เชื่อมต่อและยังไม่ทราบ MAC สำหรับ Wake-on-LAN")
         }
+    }
+
+    private suspend fun handleX96PowerOffSync(reason: String, isShutdown: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastTvPowerOffSyncMs < 4000L) return
+
+        val s = prefs.load()
+        if (!s.webOsEnabled || s.webOsTvIp.isBlank() || s.webOsClientKey.isBlank()) return
+        if (_statusFlow.value.relayMode || desiredRelayMode) {
+            Log.i(TAG, "Skip TV power off ($reason): currently in webOS relay mode")
+            return
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LGMagicPointer:TvPowerSync")?.apply {
+                setReferenceCounted(false)
+                acquire(3500L)
+            }
+        }.getOrNull()
+
+        try {
+            val connected = ensureWebOsConnected(s, if (isShutdown) 1200L else 2500L)
+            if (!connected) {
+                Log.w(TAG, "Skip TV power off ($reason): LG TV not connected")
+                return
+            }
+
+            if (!isShutdown) {
+                val fg = withTimeoutOrNull(800L) { webOsClient.getForegroundAppId() }
+                if (fg != null && !fg.startsWith("com.webos.app.hdmi", ignoreCase = true)) {
+                    Log.i(TAG, "Skip TV power off ($reason): LG TV is showing webOS app ($fg)")
+                    return
+                }
+            }
+
+            lastTvPowerOffSyncMs = SystemClock.elapsedRealtime()
+            webOsClient.turnOffTv()
+            Log.i(TAG, "Sent LG TV turnOff synced with X96 ($reason)")
+            // Give the TLS socket time to flush before the SoC enters suspend
+            delay(250L)
+        } finally {
+            runCatching {
+                if (wakeLock != null && wakeLock.isHeld) {
+                    wakeLock.release()
+                }
+            }
+        }
+    }
+
+    private suspend fun handleX96WakeSync() {
+        val s = prefs.load()
+        if (!s.webOsEnabled || s.webOsTvIp.isBlank()) return
+
+        if (s.webOsTvMac.isNotBlank()) {
+            // Brief wait for Wi-Fi/LAN link to come back after X96 resume; WoL is harmless if TV is already ON
+            delay(300L)
+            LgWebOsClient.sendWakeOnLan(s.webOsTvMac)
+            delay(1200L)
+            if (!webOsClient.isConnected()) {
+                LgWebOsClient.sendWakeOnLan(s.webOsTvMac)
+            }
+        }
+        maybeAutoConnectWebOs(s)
+        webOsClient.triggerReconnectIfNeeded()
     }
 
     private fun canConnectLoopback(): Boolean {
