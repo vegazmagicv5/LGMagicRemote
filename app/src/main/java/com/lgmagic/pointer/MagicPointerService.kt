@@ -170,7 +170,16 @@ class MagicPointerService : Service() {
     private suspend fun runBluetoothAutoConnectLoop() {
         var attempt = 0
         var lastAttemptMs = 0L
-        delay(1000L)
+
+        val privacyRes = rootManager.ensureBlePrivacyDisabled()
+        val privacyStatus = privacyRes.getOrElse { e ->
+            Log.w(TAG, "BLE privacy setup failed: ${e.message}")
+            ""
+        }
+        if (privacyRes.isSuccess) {
+            Log.i(TAG, "BLE privacy setup: $privacyStatus")
+        }
+        delay(if (privacyStatus == "DISABLED_AND_RESTARTED_BT") 3000L else 1000L)
 
         while (scope.isActive) {
             if (_statusFlow.value.connected) {

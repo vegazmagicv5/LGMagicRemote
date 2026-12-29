@@ -48,7 +48,7 @@ ndk.dir=/path/to/android-sdk/ndk/28.2.13676358
 ```bash
 gradle assembleDebug --no-daemon --max-workers=2
 ```
-ไฟล์ APK จะอยู่ที่ `app/build/outputs/apk/debug/app-debug.apk` (สคริปต์จะตรวจจับโฟลเดอร์ NDK LLVM prebuilt ตาม OS อัตโนมัติ รองรับทั้ง Linux และ macOS)
+ไฟล์ APK จะอยู่ที่ `app/build/outputs/apk/debug/app-debug.apk` (สคริปต์จะตรวจจับโฟลเดอร์ NDK LLVM prebuilt ตาม OS อัตโนมัติ รองรับทั้ง Linux, macOS และ Windows `.cmd`)
 
 ## การติดตั้งและใช้งานกับ LGE MR22N บน Android TV (X96 M200)
 1. **ติดตั้ง APK:**
@@ -60,9 +60,10 @@ gradle assembleDebug --no-daemon --max-workers=2
    - กด **Home + Back** บนรีโมทค้าง 5 วินาทีเพื่อล้างการจับคู่เดิม (ถ้าเคยต่อกับทีวี LG)
    - เปิด **ตั้งค่า Bluetooth** บนกล่อง → เลือก **Pair new device**
    - กดปุ่ม **ล้อเลื่อน (OK)** บนรีโมท 1 ครั้ง → เลือก `LGE MR22N`
+   - *สำคัญเมื่อใช้ร่วมกับทีวี LG webOS:* ให้บังหัว IR ด้านหน้ารีโมท (หรือหันรีโมทหนีจากทีวี) ระหว่างจับคู่หรือปลุกรีโมท ไม่เช่นนั้นทีวี LG จะรับสัญญาณ IR แล้ว Auto-Register แย่งรีโมทไปจับคู่แทน (สามารถใช้เทปดำเล็กๆ ปิดหัว IR ของรีโมทได้)
 3. **เริ่มใช้งาน:**
    - เปิดแอป **LG Magic Pointer** และอนุญาตสิทธิ์ Root (`su` / Magisk) หรือรัน daemon ผ่าน `adb root`
-   - ค่าเริ่มต้นจะสแกน `/dev/hidraw*` อัตโนมัติ (`auto`)
+   - เมื่อบูตเครื่อง ระบบจะปิด Android 14 BLE Local Privacy (`bluetooth.core.gap.le.privacy.enabled=false`) อัตโนมัติเพื่อให้ `LGE MR22N` ต่อกลับเข้า Public MAC เดิมของกล่องได้เสมอ และจะสแกน `/dev/hidraw*` อัตโนมัติ (`auto`)
    - เขย่ารีโมทเพื่อเปิดเคอร์เซอร์, กดล้อเลื่อน (OK) เพื่อคลิกซ้าย, หมุนล้อเพื่อ scroll, กด D-Pad เพื่อสลับกลับโหมดปุ่มกด
 
 ## การตรวจสอบปัญหาผ่าน ADB
@@ -72,4 +73,7 @@ adb -s <IP_กล่อง>:5555 shell 'cat /data/local/tmp/lg_magic.log'
 
 # เช็กสถานะสดจาก IPC
 adb -s <IP_กล่อง>:5555 shell '(echo "CMD status"; sleep 0.3) | toybox nc 127.0.0.1 47921'
+
+# เช็กว่าปิด BLE Local Privacy แล้ว
+adb -s <IP_กล่อง>:5555 shell 'getprop bluetooth.core.gap.le.privacy.enabled'
 ```

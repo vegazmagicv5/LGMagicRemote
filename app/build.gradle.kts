@@ -40,10 +40,20 @@ val buildNativeDaemon = tasks.register("buildNativeDaemon") {
     outputs.dir(generatedJniLibsDir)
 
     doLast {
+        val osName = System.getProperty("os.name").lowercase()
+        val isWindows = osName.contains("win")
+        val isMac = osName.contains("mac")
+        val defaultPrebuilt = when {
+            isWindows -> "windows-x86_64"
+            isMac -> "darwin-x86_64"
+            else -> "linux-x86_64"
+        }
+        val ext = if (isWindows) ".cmd" else ""
+
         val prebuiltDir = File(ndkDirFile, "toolchains/llvm/prebuilt")
         val hostPrebuilt = prebuiltDir.listFiles()
             ?.firstOrNull { it.isDirectory && File(it, "bin").exists() }
-            ?: File(prebuiltDir, "linux-x86_64")
+            ?: File(prebuiltDir, defaultPrebuilt)
         val toolchainBin = File(hostPrebuilt, "bin")
         require(toolchainBin.exists()) {
             "Android NDK LLVM toolchain not found at: $toolchainBin"
@@ -58,8 +68,8 @@ val buildNativeDaemon = tasks.register("buildNativeDaemon") {
         ).map { File(cppDir, it).absolutePath }
 
         val targets = listOf(
-            "armeabi-v7a" to "armv7a-linux-androideabi24-clang",
-            "arm64-v8a" to "aarch64-linux-android24-clang"
+            "armeabi-v7a" to "armv7a-linux-androideabi24-clang$ext",
+            "arm64-v8a" to "aarch64-linux-android24-clang$ext"
         )
 
         targets.forEach { (abi, compilerName) ->

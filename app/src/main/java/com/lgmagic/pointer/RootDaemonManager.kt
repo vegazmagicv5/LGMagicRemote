@@ -125,6 +125,45 @@ class RootDaemonManager(private val context: Context) {
     }
 
     /**
+     * Disables Android BLE Local Privacy (RPA) at boot so LGE MR22N always reconnects to the
+     * box's fixed Public MAC address instead of timing out on a rotated random address.
+     */
+    fun ensureBlePrivacyDisabled(): Result<String> {
+        val probe = cachedProbe ?: probeRoot()
+        if (!probe.available) {
+            return Result.failure(IllegalStateException(probe.details))
+        }
+        val script = """
+            CUR=$(getprop bluetooth.core.gap.le.privacy.enabled 2>/dev/null)
+            if [ "${'$'}CUR" = "false" ]; then
+                echo "ALREADY_FALSE"
+                exit 0
+            fi
+            if grep -qiE 'LGE|0000000F:00003412' /sys/class/hidraw/hidraw*/device/uevent 2>/dev/null; then
+                echo "SKIPPED_REMOTE_ACTIVE"
+                exit 0
+            fi
+            setprop bluetooth.core.gap.le.privacy.enabled false 2>/dev/null || true
+            NEW=$(getprop bluetooth.core.gap.le.privacy.enabled 2>/dev/null)
+            if [ "${'$'}NEW" != "false" ]; then
+                echo "SET_FAILED:${'$'}NEW"
+                exit 0
+            fi
+            BT_ON=$(settings get global bluetooth_on 2>/dev/null)
+            if [ "${'$'}BT_ON" = "1" ] || dumpsys bluetooth_manager 2>/dev/null | grep -q 'enabled: true'; then
+                cmd bluetooth_manager disable >/dev/null 2>&1 || true
+                sleep 2
+                cmd bluetooth_manager enable >/dev/null 2>&1 || true
+                echo "DISABLED_AND_RESTARTED_BT"
+            else
+                echo "DISABLED_NO_RESTART"
+            fi
+            exit 0
+        """.trimIndent()
+        return runAsRootWithOutput(probe, script)
+    }
+
+    /**
      * Triggers BluetoothHidHost.connect() as uid=0 for any bonded LG Magic Remote so it
      * automatically reconnects after TV box boot or sleep without opening Bluetooth Settings.
      */
