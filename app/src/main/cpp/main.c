@@ -100,6 +100,22 @@ typedef struct {
     airmouse_state_t     am;
     uinput_ctx_t         uinput;
     bool                 uinput_ok;
+
+    int                  clients[MAX_CLIENTS];
+
+    bool                 webos_enabled;
+    bool                 relay_mode;
+    bool                 webos_volume_always;
+    uint16_t             last_effective_btn;
+    bool                 input_btn_held;
+    bool                 input_long_fired;
+    uint64_t             input_press_ms;
+    uint16_t             relay_active_btn;
+    uint64_t             relay_btn_press_ms;
+    uint64_t             relay_btn_last_repeat_ms;
+    int                  relay_pending_dx;
+    int                  relay_pending_dy;
+    uint64_t             relay_last_move_ms;
 } daemon_state_t;
 
 static void send_line(int fd, const char *line) {
@@ -107,6 +123,87 @@ static void send_line(int fd, const char *line) {
     size_t len = strlen(line);
     ssize_t unused = send(fd, line, len, MSG_NOSIGNAL);
     (void)unused;
+}
+
+static bool is_input_button(uint16_t code) {
+    return code == LG_BTN_INPUT || code == LG_BTN_INPUT_ALT;
+}
+
+static bool is_volume_button(uint16_t code) {
+    return code == LG_BTN_VOL_UP || code == LG_BTN_VOL_DOWN || code == LG_BTN_MUTE;
+}
+
+static bool is_repeatable_relay_button(uint16_t code) {
+    return code == LG_BTN_UP ||
+           code == LG_BTN_DOWN ||
+           code == LG_BTN_LEFT ||
+           code == LG_BTN_RIGHT ||
+           code == LG_BTN_VOL_UP ||
+           code == LG_BTN_VOL_DOWN ||
+           code == LG_BTN_CH_UP ||
+           code == LG_BTN_CH_DOWN;
+}
+
+static void broadcast_line(const daemon_state_t *ds, const char *line) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ds->clients[i] >= 0) {
+            send_line(ds->clients[i], line);
+        }
+    }
+}
+
+static int count_active_clients(const daemon_state_t *ds) {
+    int count = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ds->clients[i] >= 0) count++;
+    }
+    return count;
+}
+
+static void release_uinput_held(daemon_state_t *ds) {
+    if (ds->am.left_click_held) {
+        if (ds->uinput_ok) {
+            uinput_mouse_button(&ds->uinput, BTN_LEFT, false);
+        }
+        ds->am.left_click_held = false;
+    }
+    if (ds->am.active_linux_key != 0) {
+        if (ds->uinput_ok) {
+            uinput_key_event(&ds->uinput, ds->am.active_linux_key, false);
+        }
+        ds->am.active_linux_key = 0;
+    }
+    ds->am.active_button = LG_BTN_NONE;
+}
+
+static void reset_relay_transient_state(daemon_state_t *ds) {
+    ds->relay_pending_dx = 0;
+    ds->relay_pending_dy = 0;
+    ds->relay_active_btn = LG_BTN_NONE;
+    ds->relay_btn_press_ms = 0;
+    ds->relay_btn_last_repeat_ms = 0;
+}
+
+static void flush_relay_move(daemon_state_t *ds, uint64_t t, bool force) {
+    if (ds->relay_pending_dx == 0 && ds->relay_pending_dy == 0) return;
+    if (!force && (t - ds->relay_last_move_ms < 16)) return;
+
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+             "{\"type\":\"relay_move\",\"dx\":%d,\"dy\":%d,\"down\":0}\n",
+             ds->relay_pending_dx, ds->relay_pending_dy);
+    broadcast_line(ds, msg);
+    ds->relay_pending_dx = 0;
+    ds->relay_pending_dy = 0;
+    ds->relay_last_move_ms = t;
+}
+
+static void emit_relay_button(const daemon_state_t *ds, uint16_t code) {
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+             "{\"type\":\"relay_btn\",\"code\":\"0x%04X\",\"name\":\"%s\"}\n",
+             code, lg_button_name(code));
+    broadcast_line(ds, msg);
 }
 
 static void build_status_json(const daemon_state_t *ds, char *buf, size_t len) {
@@ -127,6 +224,7 @@ static void build_status_json(const daemon_state_t *ds, char *buf, size_t len) {
         "\"sensitivityX\":%.0f,\"sensitivityY\":%.0f,\"shakeThreshold\":%.0f,"
         "\"deadzone\":%.1f,\"autoHideSec\":%.1f,\"alwaysPointer\":%s,"
         "\"invertX\":%s,\"invertY\":%s,\"invertWheel\":%s,\"swapAxes\":%s,"
+        "\"relayMode\":%s,\"webosEnabled\":%s,\"webosVolumeAlways\":%s,"
         "\"forcedHidraw\":\"%s\",\"error\":\"%s\"}\n",
         ds->connected ? "true" : "false",
         ds->uinput_ok ? "true" : "false",
@@ -148,9 +246,28 @@ static void build_status_json(const daemon_state_t *ds, char *buf, size_t len) {
         ds->am.cfg.invert_y ? "true" : "false",
         ds->am.cfg.invert_wheel ? "true" : "false",
         ds->am.cfg.swap_axes ? "true" : "false",
+        ds->relay_mode ? "true" : "false",
+        ds->webos_enabled ? "true" : "false",
+        ds->webos_volume_always ? "true" : "false",
         ds->forced_hidraw,
         esc_err
     );
+}
+
+static void set_relay_mode(daemon_state_t *ds, bool enabled, bool emit_event) {
+    ds->relay_mode = enabled;
+    release_uinput_held(ds);
+    reset_relay_transient_state(ds);
+    airmouse_set_pointer_mode(&ds->am, true);
+    if (emit_event) {
+        char ev[64];
+        snprintf(ev, sizeof(ev), "{\"type\":\"relay_mode\",\"enabled\":%s}\n",
+                 enabled ? "true" : "false");
+        broadcast_line(ds, ev);
+        char status[1024];
+        build_status_json(ds, status, sizeof(status));
+        broadcast_line(ds, status);
+    }
 }
 
 static void send_device_list(int client_fd) {
@@ -182,14 +299,11 @@ static void disconnect_remote(daemon_state_t *ds) {
         close(ds->hid_fd);
         ds->hid_fd = -1;
     }
-    if (ds->am.left_click_held && ds->uinput_ok) {
-        uinput_mouse_button(&ds->uinput, BTN_LEFT, false);
-        ds->am.left_click_held = false;
-    }
-    if (ds->am.active_linux_key != 0 && ds->uinput_ok) {
-        uinput_key_event(&ds->uinput, ds->am.active_linux_key, false);
-        ds->am.active_linux_key = 0;
-    }
+    release_uinput_held(ds);
+    reset_relay_transient_state(ds);
+    ds->input_btn_held = false;
+    ds->input_long_fired = false;
+    ds->last_effective_btn = LG_BTN_NONE;
     ds->connected = false;
     ds->scd_loaded = false;
     ds->scd_retries = 0;
@@ -268,6 +382,16 @@ static void handle_client_command(daemon_state_t *ds, int client_fd, const char 
             cfg.invert_wheel = (atoi(val) != 0);
         } else if (strcmp(key, "swap_axes") == 0) {
             cfg.swap_axes = (atoi(val) != 0);
+        } else if (strcmp(key, "webos_enabled") == 0) {
+            bool en = (atoi(val) != 0);
+            ds->webos_enabled = en;
+            if (!en && ds->relay_mode) {
+                set_relay_mode(ds, false, true);
+            }
+        } else if (strcmp(key, "webos_volume_always") == 0) {
+            ds->webos_volume_always = (atoi(val) != 0);
+        } else if (strcmp(key, "relay_mode") == 0) {
+            set_relay_mode(ds, atoi(val) != 0, false);
         } else if (strcmp(key, "hidraw") == 0) {
             if (strcmp(ds->forced_hidraw, val) != 0) {
                 snprintf(ds->forced_hidraw, sizeof(ds->forced_hidraw), "%s", val);
@@ -287,6 +411,11 @@ static void handle_client_command(daemon_state_t *ds, int client_fd, const char 
             airmouse_set_pointer_mode(&ds->am, !ds->am.pointer_mode);
         } else if (strcmp(key, "pointer_on") == 0) {
             airmouse_set_pointer_mode(&ds->am, true);
+        } else if (strcmp(key, "toggle_relay") == 0) {
+            if (ds->webos_enabled) {
+                set_relay_mode(ds, !ds->relay_mode, true);
+                return;
+            }
         } else if (strcmp(key, "rescan") == 0) {
             disconnect_remote(ds);
             try_connect_remote(ds);
@@ -373,7 +502,7 @@ static void handle_scd_input_report(daemon_state_t *ds, const uint8_t *buf, ssiz
     }
 }
 
-static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t len) {
+static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t len, uint64_t t) {
     if (len <= 0) return;
 
     /* Handle asynchronous 0xF9 SCD payload arriving on input stream */
@@ -408,24 +537,114 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
         }
     }
 
-    airmouse_output_t out;
-    airmouse_process(&ds->am, &rep, &out);
+    uint16_t effective_btn = lg_is_stream_marker(rep.button_code)
+                                 ? ds->last_effective_btn
+                                 : rep.button_code;
+    ds->last_effective_btn = effective_btn;
 
-    if (ds->uinput_ok) {
-        if (out.dx != 0 || out.dy != 0 || out.wheel != 0) {
-            uinput_mouse_move(&ds->uinput, out.dx, out.dy, out.wheel);
+    bool input_now = is_input_button(effective_btn);
+    if (ds->webos_enabled) {
+        if (input_now) {
+            if (!ds->input_btn_held) {
+                ds->input_btn_held = true;
+                ds->input_long_fired = false;
+                ds->input_press_ms = t;
+            } else if (!ds->input_long_fired && (t - ds->input_press_ms >= 1500)) {
+                ds->input_long_fired = true;
+                broadcast_line(ds, "{\"type\":\"relay_action\",\"action\":\"tv_power_off\"}\n");
+            }
+        } else if (ds->input_btn_held) {
+            bool was_long = ds->input_long_fired;
+            ds->input_btn_held = false;
+            ds->input_long_fired = false;
+            if (!was_long) {
+                set_relay_mode(ds, !ds->relay_mode, true);
+                return;
+            }
         }
-        if (out.btn_left_changed) {
-            uinput_mouse_button(&ds->uinput, BTN_LEFT, out.btn_left_down);
+    }
+
+    lg_motion_report_t am_rep = rep;
+    if (ds->webos_enabled && input_now) {
+        am_rep.button_code = LG_BTN_NONE;
+    }
+    if (ds->webos_enabled && !ds->relay_mode && ds->webos_volume_always &&
+        is_volume_button(effective_btn)) {
+        am_rep.button_code = LG_BTN_NONE;
+    }
+
+    airmouse_output_t out;
+    airmouse_process(&ds->am, &am_rep, &out);
+
+    if (!ds->relay_mode) {
+        if (ds->uinput_ok) {
+            if (out.dx != 0 || out.dy != 0 || out.wheel != 0) {
+                uinput_mouse_move(&ds->uinput, out.dx, out.dy, out.wheel);
+            }
+            if (out.btn_left_changed) {
+                uinput_mouse_button(&ds->uinput, BTN_LEFT, out.btn_left_down);
+            }
+            if (out.key_released != 0) {
+                uinput_key_event(&ds->uinput, out.key_released, false);
+            }
+            if (out.key_pressed != 0) {
+                uinput_key_event(&ds->uinput, out.key_pressed, true);
+            }
+            if (out.wheel_key_pulse != 0) {
+                uinput_key_pulse(&ds->uinput, out.wheel_key_pulse);
+            }
         }
-        if (out.key_released != 0) {
-            uinput_key_event(&ds->uinput, out.key_released, false);
+
+        if (ds->webos_enabled && ds->webos_volume_always) {
+            uint16_t vbtn = is_volume_button(effective_btn) ? effective_btn : LG_BTN_NONE;
+            if (vbtn != ds->relay_active_btn) {
+                ds->relay_active_btn = vbtn;
+                if (vbtn != LG_BTN_NONE) {
+                    emit_relay_button(ds, vbtn);
+                    ds->relay_btn_press_ms = t;
+                    ds->relay_btn_last_repeat_ms = t;
+                } else {
+                    ds->relay_btn_press_ms = 0;
+                    ds->relay_btn_last_repeat_ms = 0;
+                }
+            }
         }
-        if (out.key_pressed != 0) {
-            uinput_key_event(&ds->uinput, out.key_pressed, true);
-        }
-        if (out.wheel_key_pulse != 0) {
-            uinput_key_pulse(&ds->uinput, out.wheel_key_pulse);
+        return;
+    }
+
+    /* Relay mode: never emit /dev/uinput events; forward cursor and buttons over IPC */
+    if (out.dx != 0 || out.dy != 0) {
+        ds->relay_pending_dx += out.dx;
+        ds->relay_pending_dy += out.dy;
+        flush_relay_move(ds, t, false);
+    }
+    if (out.btn_left_changed && out.btn_left_down) {
+        flush_relay_move(ds, t, true);
+        broadcast_line(ds, "{\"type\":\"relay_click\"}\n");
+    }
+    if (out.wheel != 0) {
+        char smsg[64];
+        snprintf(smsg, sizeof(smsg), "{\"type\":\"relay_scroll\",\"dy\":%d}\n", out.wheel);
+        broadcast_line(ds, smsg);
+    }
+    if (out.wheel_key_pulse != 0) {
+        emit_relay_button(ds, (out.wheel_key_pulse == KEY_UP) ? LG_BTN_UP : LG_BTN_DOWN);
+    }
+
+    uint16_t rbtn = effective_btn;
+    if (input_now || (rbtn == LG_BTN_WHEEL_CLICK && ds->am.left_click_held)) {
+        rbtn = LG_BTN_NONE;
+    }
+    if (rbtn != ds->relay_active_btn) {
+        ds->relay_active_btn = rbtn;
+        if (rbtn != LG_BTN_NONE) {
+            flush_relay_move(ds, t, true);
+            emit_relay_button(ds, rbtn);
+            ds->relay_btn_press_ms = t;
+            ds->relay_btn_last_repeat_ms = t;
+        } else {
+            ds->relay_btn_press_ms = 0;
+            ds->relay_btn_last_repeat_ms = 0;
         }
     }
 }
@@ -436,6 +655,13 @@ int main(int argc, char **argv) {
     memset(&ds, 0, sizeof(ds));
     ds.hid_fd = -1;
     snprintf(ds.forced_hidraw, sizeof(ds.forced_hidraw), "auto");
+
+    char client_bufs[MAX_CLIENTS][512];
+    size_t client_lens[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        ds.clients[i] = -1;
+        client_lens[i] = 0;
+    }
 
     airmouse_config_t cfg;
     airmouse_config_default(&cfg);
@@ -473,14 +699,6 @@ int main(int argc, char **argv) {
     if (srv_fd < 0) {
         fprintf(stderr, "[lg_magic_daemon] Failed to bind 127.0.0.1:%d (%s)\n",
                 ipc_port, strerror(errno));
-    }
-
-    int clients[MAX_CLIENTS];
-    char client_bufs[MAX_CLIENTS][512];
-    size_t client_lens[MAX_CLIENTS];
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        clients[i] = -1;
-        client_lens[i] = 0;
     }
 
     try_connect_remote(&ds);
@@ -521,16 +739,21 @@ int main(int argc, char **argv) {
         int client_pfd_map[MAX_CLIENTS];
         for (int i = 0; i < MAX_CLIENTS; i++) {
             client_pfd_map[i] = -1;
-            if (clients[i] >= 0) {
+            if (ds.clients[i] >= 0) {
                 client_pfd_map[i] = nfds;
-                pfds[nfds].fd = clients[i];
+                pfds[nfds].fd = ds.clients[i];
                 pfds[nfds].events = POLLIN;
                 pfds[nfds].revents = 0;
                 nfds++;
             }
         }
 
-        int prc = poll(pfds, (nfds_t)nfds, 100);
+        int poll_timeout = ((ds.relay_mode && (ds.relay_pending_dx != 0 || ds.relay_pending_dy != 0)) ||
+                            ds.input_btn_held ||
+                            ds.relay_active_btn != LG_BTN_NONE)
+                               ? 16
+                               : 100;
+        int prc = poll(pfds, (nfds_t)nfds, poll_timeout);
         uint64_t t = now_ms();
 
         /* Read HID reports if available */
@@ -546,7 +769,7 @@ int main(int argc, char **argv) {
                 for (int burst = 0; burst < 16; burst++) {
                     ssize_t rlen = read(ds.hid_fd, rbuf, sizeof(rbuf));
                     if (rlen > 0) {
-                        process_hid_packet(&ds, rbuf, rlen);
+                        process_hid_packet(&ds, rbuf, rlen, now_ms());
                     } else if (rlen < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                         if (errno == EINTR) continue;
                         break;
@@ -561,6 +784,25 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* Timers: INPUT long-press, relay cursor flush, and repeatable button auto-repeat */
+        t = now_ms();
+        if (ds.webos_enabled && ds.input_btn_held && !ds.input_long_fired &&
+            (t - ds.input_press_ms >= 1500)) {
+            ds.input_long_fired = true;
+            broadcast_line(&ds, "{\"type\":\"relay_action\",\"action\":\"tv_power_off\"}\n");
+        }
+        if (ds.relay_mode) {
+            flush_relay_move(&ds, t, false);
+        }
+        if (ds.relay_active_btn != LG_BTN_NONE &&
+            is_repeatable_relay_button(ds.relay_active_btn) &&
+            (ds.relay_mode || (ds.webos_enabled && ds.webos_volume_always && is_volume_button(ds.relay_active_btn))) &&
+            (t - ds.relay_btn_press_ms >= 400) &&
+            (t - ds.relay_btn_last_repeat_ms >= 110)) {
+            emit_relay_button(&ds, ds.relay_active_btn);
+            ds.relay_btn_last_repeat_ms = t;
+        }
+
         /* Accept new Android app IPC clients */
         if (prc > 0 && srv_pfd_idx >= 0 && (pfds[srv_pfd_idx].revents & POLLIN)) {
             int cfd = accept(srv_fd, NULL, NULL);
@@ -569,8 +811,8 @@ int main(int argc, char **argv) {
                 if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
                 bool stored = false;
                 for (int i = 0; i < MAX_CLIENTS; i++) {
-                    if (clients[i] < 0) {
-                        clients[i] = cfd;
+                    if (ds.clients[i] < 0) {
+                        ds.clients[i] = cfd;
                         client_lens[i] = 0;
                         stored = true;
                         char status[1024];
@@ -590,11 +832,14 @@ int main(int argc, char **argv) {
                 if (pi < 0 || !(pfds[pi].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 
                 char tmp[256];
-                ssize_t n = recv(clients[i], tmp, sizeof(tmp), 0);
+                ssize_t n = recv(ds.clients[i], tmp, sizeof(tmp), 0);
                 if (n <= 0) {
-                    close(clients[i]);
-                    clients[i] = -1;
+                    close(ds.clients[i]);
+                    ds.clients[i] = -1;
                     client_lens[i] = 0;
+                    if (count_active_clients(&ds) == 0 && ds.relay_mode) {
+                        set_relay_mode(&ds, false, false);
+                    }
                     continue;
                 }
 
@@ -603,7 +848,7 @@ int main(int argc, char **argv) {
                     if (ch == '\n' || ch == '\r') {
                         if (client_lens[i] > 0) {
                             client_bufs[i][client_lens[i]] = '\0';
-                            handle_client_command(&ds, clients[i], client_bufs[i]);
+                            handle_client_command(&ds, ds.clients[i], client_bufs[i]);
                             client_lens[i] = 0;
                         }
                     } else if (client_lens[i] + 1 < sizeof(client_bufs[i])) {
@@ -622,27 +867,16 @@ int main(int argc, char **argv) {
         /* Broadcast live status telemetry at ~8 Hz to connected Android UI clients */
         if (t - ds.last_broadcast_ms >= 125) {
             ds.last_broadcast_ms = t;
-            bool any_client = false;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (clients[i] >= 0) {
-                    any_client = true;
-                    break;
-                }
-            }
-            if (any_client) {
+            if (count_active_clients(&ds) > 0) {
                 char status[1024];
                 build_status_json(&ds, status, sizeof(status));
-                for (int i = 0; i < MAX_CLIENTS; i++) {
-                    if (clients[i] >= 0) {
-                        send_line(clients[i], status);
-                    }
-                }
+                broadcast_line(&ds, status);
             }
         }
     }
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i] >= 0) close(clients[i]);
+        if (ds.clients[i] >= 0) close(ds.clients[i]);
     }
     if (srv_fd >= 0) close(srv_fd);
     disconnect_remote(&ds);

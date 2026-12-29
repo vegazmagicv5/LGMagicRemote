@@ -17,7 +17,16 @@ class PreferencesManager(context: Context) {
         invertWheel = prefs.getBoolean(KEY_INVERT_WHEEL, false),
         swapAxes = prefs.getBoolean(KEY_SWAP_AXES, false),
         autoStartOnBoot = prefs.getBoolean(KEY_AUTO_START, true),
-        forcedHidraw = prefs.getString(KEY_FORCED_HIDRAW, "auto") ?: "auto"
+        forcedHidraw = prefs.getString(KEY_FORCED_HIDRAW, "auto") ?: "auto",
+        webOsEnabled = prefs.getBoolean(KEY_WEBOS_ENABLED, false),
+        webOsTvIp = prefs.getString(KEY_WEBOS_TV_IP, "") ?: "",
+        webOsTvName = prefs.getString(KEY_WEBOS_TV_NAME, "") ?: "",
+        webOsClientKey = prefs.getString(KEY_WEBOS_CLIENT_KEY, "") ?: "",
+        webOsUseTls = prefs.getBoolean(KEY_WEBOS_USE_TLS, true),
+        webOsReturnInputId = prefs.getString(KEY_WEBOS_RETURN_INPUT, "auto") ?: "auto",
+        webOsLastAutoInputId = prefs.getString(KEY_WEBOS_LAST_AUTO_INPUT, "") ?: "",
+        webOsTvMac = prefs.getString(KEY_WEBOS_TV_MAC, "") ?: "",
+        webOsVolumeAlways = prefs.getBoolean(KEY_WEBOS_VOLUME_ALWAYS, false)
     )
 
     fun save(s: PointerSettings) {
@@ -34,6 +43,15 @@ class PreferencesManager(context: Context) {
             .putBoolean(KEY_SWAP_AXES, s.swapAxes)
             .putBoolean(KEY_AUTO_START, s.autoStartOnBoot)
             .putString(KEY_FORCED_HIDRAW, s.forcedHidraw)
+            .putBoolean(KEY_WEBOS_ENABLED, s.webOsEnabled)
+            .putString(KEY_WEBOS_TV_IP, s.webOsTvIp)
+            .putString(KEY_WEBOS_TV_NAME, s.webOsTvName)
+            .putString(KEY_WEBOS_CLIENT_KEY, s.webOsClientKey)
+            .putBoolean(KEY_WEBOS_USE_TLS, s.webOsUseTls)
+            .putString(KEY_WEBOS_RETURN_INPUT, s.webOsReturnInputId)
+            .putString(KEY_WEBOS_LAST_AUTO_INPUT, s.webOsLastAutoInputId)
+            .putString(KEY_WEBOS_TV_MAC, s.webOsTvMac)
+            .putBoolean(KEY_WEBOS_VOLUME_ALWAYS, s.webOsVolumeAlways)
             .apply()
     }
 
@@ -50,5 +68,14 @@ class PreferencesManager(context: Context) {
         private const val KEY_SWAP_AXES = "swap_axes"
         private const val KEY_AUTO_START = "auto_start_boot"
         private const val KEY_FORCED_HIDRAW = "forced_hidraw"
+        private const val KEY_WEBOS_ENABLED = "webos_enabled"
+        private const val KEY_WEBOS_TV_IP = "webos_tv_ip"
+        private const val KEY_WEBOS_TV_NAME = "webos_tv_name"
+        private const val KEY_WEBOS_CLIENT_KEY = "webos_client_key"
+        private const val KEY_WEBOS_USE_TLS = "webos_use_tls"
+        private const val KEY_WEBOS_RETURN_INPUT = "webos_return_input"
+        private const val KEY_WEBOS_LAST_AUTO_INPUT = "webos_last_auto_input"
+        private const val KEY_WEBOS_TV_MAC = "webos_tv_mac"
+        private const val KEY_WEBOS_VOLUME_ALWAYS = "webos_volume_always"
     }
 }

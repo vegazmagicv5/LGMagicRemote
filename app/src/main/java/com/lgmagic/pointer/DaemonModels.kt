@@ -24,6 +24,9 @@ data class DaemonStatus(
     val omegaDps: Float = 0f,
     val lastButton: String = "0x0000",
     val lastButtonName: String = "NONE",
+    val relayMode: Boolean = false,
+    val webosEnabled: Boolean = false,
+    val webosVolumeAlways: Boolean = false,
     val forcedHidraw: String = "auto",
     val error: String = ""
 ) {
@@ -53,6 +56,9 @@ data class DaemonStatus(
                 omegaDps = json.optDouble("omegaDps", 0.0).toFloat(),
                 lastButton = json.optString("lastButton", "0x0000"),
                 lastButtonName = json.optString("lastButtonName", "NONE"),
+                relayMode = json.optBoolean("relayMode", false),
+                webosEnabled = json.optBoolean("webosEnabled", false),
+                webosVolumeAlways = json.optBoolean("webosVolumeAlways", false),
                 forcedHidraw = json.optString("forcedHidraw", "auto"),
                 error = json.optString("error", "")
             )
@@ -81,5 +87,53 @@ data class PointerSettings(
     val invertWheel: Boolean = false,
     val swapAxes: Boolean = false,
     val autoStartOnBoot: Boolean = true,
-    val forcedHidraw: String = "auto"
+    val forcedHidraw: String = "auto",
+    val webOsEnabled: Boolean = false,
+    val webOsTvIp: String = "",
+    val webOsTvName: String = "",
+    val webOsClientKey: String = "",
+    val webOsUseTls: Boolean = true,
+    val webOsReturnInputId: String = "auto",
+    val webOsLastAutoInputId: String = "",
+    val webOsTvMac: String = "",
+    val webOsVolumeAlways: Boolean = false
+)
+
+enum class WebOsConnectionState {
+    UNCONFIGURED,
+    DISCONNECTED,
+    CONNECTING,
+    AWAITING_PROMPT,
+    AWAITING_PIN,
+    CONNECTED,
+    ERROR
+}
+
+enum class WebOsPairingMode {
+    PIN,
+    PROMPT
+}
+
+data class WebOsStatus(
+    val state: WebOsConnectionState = WebOsConnectionState.UNCONFIGURED,
+    val tvIp: String = "",
+    val tvName: String = "",
+    val relayMode: Boolean = false,
+    val returnInputId: String = "auto",
+    val tvMac: String = "",
+    val pointerReady: Boolean = false,
+    val lastError: String = ""
+)
+
+data class DiscoveredWebOsTv(
+    val ip: String,
+    val name: String,
+    val model: String = ""
+)
+
+data class WebOsExternalInput(
+    val id: String,
+    val label: String,
+    val appId: String,
+    val connected: Boolean
 )

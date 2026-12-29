@@ -46,6 +46,8 @@ class MagicPointerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var prefs: PreferencesManager
     private lateinit var rootManager: RootDaemonManager
+    private lateinit var webOsClient: LgWebOsClient
+    private var webOsStatusJob: Job? = null
     private var ipcJob: Job? = null
     private var btAutoConnectJob: Job? = null
     private val btReconnectSignal = Channel<Unit>(Channel.CONFLATED)
@@ -82,6 +84,31 @@ class MagicPointerService : Service() {
         super.onCreate()
         prefs = PreferencesManager(this)
         rootManager = RootDaemonManager(this)
+        webOsClient = LgWebOsClient(
+            onCredentialsUpdated = { ip, clientKey, useTls ->
+                val cur = prefs.load()
+                val updated = cur.copy(
+                    webOsEnabled = true,
+                    webOsTvIp = ip,
+                    webOsClientKey = clientKey,
+                    webOsUseTls = useTls
+                )
+                prefs.save(updated)
+                pushAllSettings(updated)
+            },
+            onMacLearned = { mac ->
+                val cur = prefs.load()
+                if (cur.webOsTvMac != mac) {
+                    prefs.save(cur.copy(webOsTvMac = mac))
+                }
+            }
+        )
+        webOsStatusJob = scope.launch {
+            webOsClient.statusFlow.collect { ws ->
+                _webOsStatusFlow.value = ws
+            }
+        }
+        syncWebOsMetadata(prefs.load(), _statusFlow.value.relayMode)
         createNotificationChannel()
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
@@ -114,12 +141,84 @@ class MagicPointerService : Service() {
                 return START_STICKY
             }
             ACTION_PUSH_SETTINGS -> {
-                pushAllSettings(prefs.load())
+                val s = prefs.load()
+                pushAllSettings(s)
+                syncWebOsMetadata(s, _statusFlow.value.relayMode)
+                maybeAutoConnectWebOs(s)
+                return START_STICKY
+            }
+            ACTION_WEBOS_CONNECT -> {
+                handleWebOsConnectIntent(intent)
+                return START_STICKY
+            }
+            ACTION_WEBOS_SUBMIT_PIN -> {
+                val pin = intent.getStringExtra(EXTRA_PIN).orEmpty()
+                if (pin.isNotBlank()) {
+                    webOsClient.submitPin(pin)
+                }
+                return START_STICKY
+            }
+            ACTION_WEBOS_REFRESH_INPUTS -> {
+                scope.launch {
+                    val s = prefs.load()
+                    if (!webOsClient.isConnected() && s.webOsTvIp.isNotBlank() && s.webOsClientKey.isNotBlank()) {
+                        maybeAutoConnectWebOs(s)
+                        webOsClient.awaitConnected(2500L)
+                    }
+                    if (webOsClient.isConnected()) {
+                        _webOsInputsFlow.value = webOsClient.getExternalInputList()
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_WEBOS_POWER_OFF -> {
+                scope.launch {
+                    val s = prefs.load()
+                    if (!webOsClient.isConnected() && s.webOsTvIp.isNotBlank() && s.webOsClientKey.isNotBlank()) {
+                        maybeAutoConnectWebOs(s)
+                        webOsClient.awaitConnected(2500L)
+                    }
+                    if (webOsClient.isConnected()) {
+                        webOsClient.turnOffTv()
+                        if (_statusFlow.value.relayMode) {
+                            sendCommandAsync("SET relay_mode 0")
+                            webOsClient.setRelayModeFlag(false)
+                        }
+                    } else {
+                        webOsClient.setLastError("ยังไม่ได้เชื่อมต่อทีวี LG")
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_WEBOS_WAKE -> {
+                scope.launch {
+                    val s = prefs.load()
+                    if (s.webOsTvMac.isBlank()) {
+                        webOsClient.setLastError("ยังไม่ทราบ MAC ของทีวี (กรุณาเชื่อมต่อทีวีตอนเปิดอยู่ก่อน 1 ครั้ง)")
+                    } else {
+                        val ok = LgWebOsClient.sendWakeOnLan(s.webOsTvMac)
+                        if (!ok) {
+                            webOsClient.setLastError("ส่ง Wake-on-LAN ไม่สำเร็จ (${s.webOsTvMac})")
+                        }
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_WEBOS_TOGGLE_MODE -> {
+                val s = prefs.load()
+                if (!s.webOsEnabled || s.webOsTvIp.isBlank()) {
+                    webOsClient.setLastError("กรุณาตั้งค่าและจับคู่ทีวี LG ก่อนสลับโหมด")
+                } else {
+                    sendCommandAsync("CMD toggle_relay")
+                }
                 return START_STICKY
             }
         }
 
         startForegroundCompat("กำลังเชื่อมต่อ LG Magic Remote...")
+        val loaded = prefs.load()
+        syncWebOsMetadata(loaded, _statusFlow.value.relayMode)
+        maybeAutoConnectWebOs(loaded)
         if (ipcJob == null || ipcJob?.isActive != true) {
             ipcJob = scope.launch { runDaemonSupervisor() }
         } else if (!_statusFlow.value.connected) {
@@ -136,8 +235,10 @@ class MagicPointerService : Service() {
             }
             receiverRegistered = false
         }
+        webOsStatusJob?.cancel()
         btAutoConnectJob?.cancel()
         ipcJob?.cancel()
+        webOsClient.destroy()
         scope.cancel()
         super.onDestroy()
     }
@@ -148,6 +249,7 @@ class MagicPointerService : Service() {
         btAutoConnectJob?.cancel()
         ipcJob?.cancel()
         scope.launch {
+            webOsClient.disconnect()
             sendCommandDirect("CMD quit")
             delay(150)
             rootManager.stopDaemon()
@@ -349,7 +451,9 @@ class MagicPointerService : Service() {
             val json = JSONObject(line)
             when (json.optString("type")) {
                 "status" -> {
-                    _statusFlow.value = DaemonStatus.fromJson(json, rootAvailable)
+                    val st = DaemonStatus.fromJson(json, rootAvailable)
+                    _statusFlow.value = st
+                    webOsClient.setRelayModeFlag(st.relayMode)
                 }
                 "devices" -> {
                     val arr = json.optJSONArray("items")
@@ -371,9 +475,188 @@ class MagicPointerService : Service() {
                     }
                     _devicesFlow.value = list
                 }
+                "relay_mode" -> {
+                    val enabled = json.optBoolean("enabled", false)
+                    scope.launch { handleRelayModeChanged(enabled) }
+                }
+                "relay_move" -> {
+                    webOsClient.sendMove(
+                        dx = json.optInt("dx", 0),
+                        dy = json.optInt("dy", 0),
+                        down = json.optInt("down", 0)
+                    )
+                }
+                "relay_click" -> {
+                    webOsClient.sendClick()
+                }
+                "relay_scroll" -> {
+                    webOsClient.sendScroll(json.optInt("dy", 0))
+                }
+                "relay_btn" -> {
+                    val name = json.optString("name")
+                    if (name.isNotBlank()) {
+                        webOsClient.handleDaemonButton(name)
+                    }
+                }
+                "relay_action" -> {
+                    if (json.optString("action") == "tv_power_off") {
+                        scope.launch { handleTvPowerToggleAction() }
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Malformed JSON from daemon: $line", e)
+        }
+    }
+
+    private fun handleWebOsConnectIntent(intent: Intent) {
+        val ip = intent.getStringExtra(EXTRA_IP)?.trim().orEmpty()
+        val name = intent.getStringExtra(EXTRA_NAME)?.trim().orEmpty()
+        val modeName = intent.getStringExtra(EXTRA_PAIRING_MODE).orEmpty()
+        val forceRepair = intent.getBooleanExtra(EXTRA_FORCE_REPAIR, false)
+        val pairingMode = runCatching { WebOsPairingMode.valueOf(modeName) }
+            .getOrDefault(WebOsPairingMode.PIN)
+
+        val cur = prefs.load()
+        if (ip.isBlank()) {
+            val cleared = cur.copy(
+                webOsEnabled = false,
+                webOsTvIp = "",
+                webOsTvName = "",
+                webOsClientKey = "",
+                webOsTvMac = "",
+                webOsLastAutoInputId = ""
+            )
+            prefs.save(cleared)
+            webOsClient.disconnect(clearError = true)
+            syncWebOsMetadata(cleared, false)
+            pushAllSettings(cleared)
+            sendCommandAsync("SET relay_mode 0")
+            return
+        }
+
+        val ipChanged = cur.webOsTvIp != ip
+        val nextKey = if (forceRepair || ipChanged) "" else cur.webOsClientKey
+        val nextMac = if (ipChanged) "" else cur.webOsTvMac
+        val updated = cur.copy(
+            webOsEnabled = true,
+            webOsTvIp = ip,
+            webOsTvName = name.ifBlank { if (ipChanged) "LG webOS TV" else cur.webOsTvName.ifBlank { "LG webOS TV" } },
+            webOsClientKey = nextKey,
+            webOsTvMac = nextMac
+        )
+        prefs.save(updated)
+        syncWebOsMetadata(updated, _statusFlow.value.relayMode)
+        pushAllSettings(updated)
+
+        webOsClient.connect(
+            ip = updated.webOsTvIp,
+            tvName = updated.webOsTvName,
+            clientKey = updated.webOsClientKey,
+            useTlsPreferred = updated.webOsUseTls,
+            pairingMode = pairingMode,
+            returnInputId = updated.webOsReturnInputId,
+            tvMac = updated.webOsTvMac,
+            forceRepair = forceRepair || ipChanged
+        )
+    }
+
+    private fun syncWebOsMetadata(s: PointerSettings, relayMode: Boolean) {
+        webOsClient.syncMetadata(
+            tvIp = s.webOsTvIp,
+            tvName = s.webOsTvName,
+            returnInputId = s.webOsReturnInputId,
+            tvMac = s.webOsTvMac,
+            relayMode = relayMode
+        )
+    }
+
+    private fun maybeAutoConnectWebOs(s: PointerSettings) {
+        if (!s.webOsEnabled || s.webOsTvIp.isBlank() || s.webOsClientKey.isBlank()) return
+        val curState = webOsClient.statusFlow.value.state
+        if (curState == WebOsConnectionState.CONNECTED ||
+            curState == WebOsConnectionState.CONNECTING ||
+            curState == WebOsConnectionState.AWAITING_PIN ||
+            curState == WebOsConnectionState.AWAITING_PROMPT
+        ) {
+            return
+        }
+        webOsClient.connect(
+            ip = s.webOsTvIp,
+            tvName = s.webOsTvName,
+            clientKey = s.webOsClientKey,
+            useTlsPreferred = s.webOsUseTls,
+            pairingMode = WebOsPairingMode.PROMPT,
+            returnInputId = s.webOsReturnInputId,
+            tvMac = s.webOsTvMac,
+            forceRepair = false
+        )
+    }
+
+    private suspend fun handleRelayModeChanged(enabled: Boolean) {
+        val s = prefs.load()
+        if (enabled) {
+            if (!webOsClient.isConnected() && s.webOsTvIp.isNotBlank() && s.webOsClientKey.isNotBlank()) {
+                maybeAutoConnectWebOs(s)
+                webOsClient.awaitConnected(2500L)
+            }
+            if (!webOsClient.isConnected()) {
+                Log.w(TAG, "Cannot enter webOS relay mode: TV not connected; reverting to X96")
+                sendCommandAsync("SET relay_mode 0")
+                webOsClient.setRelayModeFlag(false)
+                webOsClient.setLastError("ยังไม่เชื่อมต่อทีวี LG — สลับกลับโหมด X96 อัตโนมัติ")
+                return
+            }
+
+            if (s.webOsReturnInputId.equals("auto", ignoreCase = true)) {
+                val fgApp = webOsClient.getForegroundAppId()
+                val detected = LgWebOsClient.appIdToInputId(fgApp)
+                if (detected != null && detected != s.webOsLastAutoInputId) {
+                    prefs.save(s.copy(webOsLastAutoInputId = detected))
+                    Log.i(TAG, "Remembered X96 HDMI input before switching: $detected")
+                }
+            }
+
+            webOsClient.setRelayModeFlag(true)
+            updateNotification("โหมดทีวี LG webOS (${s.webOsTvName.ifBlank { s.webOsTvIp }})")
+            webOsClient.openHome()
+            webOsClient.showToast("ควบคุมทีวี LG webOS (กดปลั๊กไฟเพื่อกลับ X96)")
+        } else {
+            webOsClient.setRelayModeFlag(false)
+            val st = _statusFlow.value
+            updateNotification(
+                if (st.connected) "เชื่อมต่อแล้ว: ${st.deviceName} (แบต ${st.battery}%)"
+                else "รอการเชื่อมต่อ LG Magic Remote ผ่าน Bluetooth..."
+            )
+            if (webOsClient.isConnected()) {
+                val targetInput = when {
+                    !s.webOsReturnInputId.equals("auto", ignoreCase = true) && s.webOsReturnInputId.isNotBlank() ->
+                        s.webOsReturnInputId
+                    s.webOsLastAutoInputId.isNotBlank() -> s.webOsLastAutoInputId
+                    else -> {
+                        val inputs = webOsClient.getExternalInputList()
+                        inputs.firstOrNull { it.connected && it.id.startsWith("HDMI", ignoreCase = true) }?.id
+                            ?: "HDMI_1"
+                    }
+                }
+                webOsClient.switchInput(targetInput)
+                webOsClient.showToast("กลับสู่กล่อง X96 Android TV")
+            }
+        }
+    }
+
+    private suspend fun handleTvPowerToggleAction() {
+        val s = prefs.load()
+        if (webOsClient.isConnected()) {
+            webOsClient.turnOffTv()
+            if (_statusFlow.value.relayMode) {
+                sendCommandAsync("SET relay_mode 0")
+                webOsClient.setRelayModeFlag(false)
+            }
+        } else if (s.webOsTvMac.isNotBlank()) {
+            LgWebOsClient.sendWakeOnLan(s.webOsTvMac)
+        } else {
+            webOsClient.setLastError("ทีวียังไม่เชื่อมต่อและยังไม่ทราบ MAC สำหรับ Wake-on-LAN")
         }
     }
 
@@ -399,6 +682,8 @@ class MagicPointerService : Service() {
         writer.println("SET invert_y ${if (s.invertY) 1 else 0}")
         writer.println("SET invert_wheel ${if (s.invertWheel) 1 else 0}")
         writer.println("SET swap_axes ${if (s.swapAxes) 1 else 0}")
+        writer.println("SET webos_enabled ${if (s.webOsEnabled && s.webOsTvIp.isNotBlank()) 1 else 0}")
+        writer.println("SET webos_volume_always ${if (s.webOsVolumeAlways) 1 else 0}")
         writer.println("SET hidraw ${s.forcedHidraw}")
     }
 
@@ -482,13 +767,31 @@ class MagicPointerService : Service() {
         const val ACTION_STOP = "com.lgmagic.pointer.ACTION_STOP"
         const val ACTION_COMMAND = "com.lgmagic.pointer.ACTION_COMMAND"
         const val ACTION_PUSH_SETTINGS = "com.lgmagic.pointer.ACTION_PUSH_SETTINGS"
+        const val ACTION_WEBOS_CONNECT = "com.lgmagic.pointer.ACTION_WEBOS_CONNECT"
+        const val ACTION_WEBOS_SUBMIT_PIN = "com.lgmagic.pointer.ACTION_WEBOS_SUBMIT_PIN"
+        const val ACTION_WEBOS_REFRESH_INPUTS = "com.lgmagic.pointer.ACTION_WEBOS_REFRESH_INPUTS"
+        const val ACTION_WEBOS_POWER_OFF = "com.lgmagic.pointer.ACTION_WEBOS_POWER_OFF"
+        const val ACTION_WEBOS_WAKE = "com.lgmagic.pointer.ACTION_WEBOS_WAKE"
+        const val ACTION_WEBOS_TOGGLE_MODE = "com.lgmagic.pointer.ACTION_WEBOS_TOGGLE_MODE"
+
         const val EXTRA_CMD = "extra_cmd"
+        const val EXTRA_IP = "extra_ip"
+        const val EXTRA_NAME = "extra_name"
+        const val EXTRA_PAIRING_MODE = "extra_pairing_mode"
+        const val EXTRA_FORCE_REPAIR = "extra_force_repair"
+        const val EXTRA_PIN = "extra_pin"
 
         private val _statusFlow = MutableStateFlow(DaemonStatus())
         val statusFlow: StateFlow<DaemonStatus> = _statusFlow.asStateFlow()
 
         private val _devicesFlow = MutableStateFlow<List<HidrawDeviceItem>>(emptyList())
         val devicesFlow: StateFlow<List<HidrawDeviceItem>> = _devicesFlow.asStateFlow()
+
+        private val _webOsStatusFlow = MutableStateFlow(WebOsStatus())
+        val webOsStatusFlow: StateFlow<WebOsStatus> = _webOsStatusFlow.asStateFlow()
+
+        private val _webOsInputsFlow = MutableStateFlow<List<WebOsExternalInput>>(emptyList())
+        val webOsInputsFlow: StateFlow<List<WebOsExternalInput>> = _webOsInputsFlow.asStateFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, MagicPointerService::class.java).setAction(ACTION_START)
@@ -514,6 +817,53 @@ class MagicPointerService : Service() {
         fun pushSettings(context: Context) {
             val intent = Intent(context, MagicPointerService::class.java)
                 .setAction(ACTION_PUSH_SETTINGS)
+            context.startService(intent)
+        }
+
+        fun connectWebOs(
+            context: Context,
+            ip: String,
+            name: String = "",
+            pairingMode: WebOsPairingMode = WebOsPairingMode.PIN,
+            forceRepair: Boolean = false
+        ) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_CONNECT)
+                .putExtra(EXTRA_IP, ip)
+                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_PAIRING_MODE, pairingMode.name)
+                .putExtra(EXTRA_FORCE_REPAIR, forceRepair)
+            context.startService(intent)
+        }
+
+        fun submitWebOsPin(context: Context, pin: String) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_SUBMIT_PIN)
+                .putExtra(EXTRA_PIN, pin)
+            context.startService(intent)
+        }
+
+        fun refreshWebOsInputs(context: Context) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_REFRESH_INPUTS)
+            context.startService(intent)
+        }
+
+        fun powerOffWebOs(context: Context) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_POWER_OFF)
+            context.startService(intent)
+        }
+
+        fun wakeWebOs(context: Context) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_WAKE)
+            context.startService(intent)
+        }
+
+        fun toggleWebOsMode(context: Context) {
+            val intent = Intent(context, MagicPointerService::class.java)
+                .setAction(ACTION_WEBOS_TOGGLE_MODE)
             context.startService(intent)
         }
     }

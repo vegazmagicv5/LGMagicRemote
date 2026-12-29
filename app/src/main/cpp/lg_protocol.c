@@ -394,13 +394,17 @@ const char *lg_button_name(uint16_t button_code) {
         case LG_BTN_LIST_MR19:
         case LG_BTN_LIST_MR20:   return "LIST";
         case LG_BTN_NETFLIX:     return "NETFLIX";
+        case LG_BTN_IVI:         return "IVI";
         case LG_BTN_PRIME:       return "PRIME";
         case LG_BTN_BLUE:        return "BLUE";
         case LG_BTN_YELLOW:      return "YELLOW";
         case LG_BTN_GREEN:       return "GREEN";
         case LG_BTN_RED:         return "RED";
+        case LG_BTN_NEWS:        return "NEWS";
         case LG_BTN_HOME:        return "HOME";
+        case LG_BTN_MOVIES:      return "MOVIES";
         case LG_BTN_VOICE:       return "VOICE";
+        case LG_BTN_STB_MENU:    return "STB_MENU";
         case LG_BTN_SLEEP:       return "SLEEP";
         case LG_BTN_GUIDE:       return "GUIDE";
         case LG_BTN_PLAY:        return "PLAY";

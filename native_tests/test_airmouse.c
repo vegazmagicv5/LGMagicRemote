@@ -476,6 +476,21 @@ static void test_one_euro_smoothstep_and_accel(void) {
            slow_px_per_rad, fast_px_per_rad);
 }
 
+static void test_button_names(void) {
+    assert(strcmp(lg_button_name(LG_BTN_INPUT), "INPUT") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_INPUT_ALT), "INPUT") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_STB_MENU), "STB_MENU") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_SLEEP), "SLEEP") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_HOME), "HOME") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_VOL_UP), "VOL_UP") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_VOL_DOWN), "VOL_DOWN") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_MUTE), "MUTE") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_MOVIES), "MOVIES") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_NEWS), "NEWS") == 0);
+    assert(strcmp(lg_button_name(LG_BTN_IVI), "IVI") == 0);
+    printf("[PASS] test_button_names\n");
+}
+
 int main(void) {
     test_parse_0xfd_report();
     test_parse_scd();
@@ -483,6 +498,7 @@ int main(void) {
     test_airmouse_roll_invariance_and_modes();
     test_auto_bias_eliminates_drift();
     test_one_euro_smoothstep_and_accel();
+    test_button_names();
     printf("ALL NATIVE PROTOCOL & AIRMOUSE TESTS PASSED!\n");
     return 0;
 }
