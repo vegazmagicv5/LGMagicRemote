@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -115,8 +116,8 @@ typedef struct {
     uint64_t             relay_btn_last_repeat_ms;
     int                  relay_pending_dx;
     int                  relay_pending_dy;
-    uint64_t             relay_last_move_ms;
     uint64_t             relay_last_dpad_ms;
+    uint64_t             last_toggle_ms;
 } daemon_state_t;
 
 static void send_line(int fd, const char *line) {
@@ -185,9 +186,8 @@ static void reset_relay_transient_state(daemon_state_t *ds) {
     ds->relay_btn_last_repeat_ms = 0;
 }
 
-static void flush_relay_move(daemon_state_t *ds, uint64_t t, bool force) {
+static void flush_relay_move(daemon_state_t *ds) {
     if (ds->relay_pending_dx == 0 && ds->relay_pending_dy == 0) return;
-    if (!force && (t - ds->relay_last_move_ms < 16)) return;
 
     char msg[128];
     snprintf(msg, sizeof(msg),
@@ -196,7 +196,6 @@ static void flush_relay_move(daemon_state_t *ds, uint64_t t, bool force) {
     broadcast_line(ds, msg);
     ds->relay_pending_dx = 0;
     ds->relay_pending_dy = 0;
-    ds->relay_last_move_ms = t;
 }
 
 static void emit_relay_button(const daemon_state_t *ds, uint16_t code) {
@@ -558,7 +557,8 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
             bool was_long = ds->input_long_fired;
             ds->input_btn_held = false;
             ds->input_long_fired = false;
-            if (!was_long) {
+            if (!was_long && (t - ds->last_toggle_ms >= 250)) {
+                ds->last_toggle_ms = t;
                 set_relay_mode(ds, !ds->relay_mode, true);
                 return;
             }
@@ -634,10 +634,9 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
     if (out.dx != 0 || out.dy != 0) {
         ds->relay_pending_dx += out.dx;
         ds->relay_pending_dy += out.dy;
-        flush_relay_move(ds, t, false);
     }
     if (out.btn_left_changed && out.btn_left_down) {
-        flush_relay_move(ds, t, true);
+        flush_relay_move(ds);
         broadcast_line(ds, "{\"type\":\"relay_click\"}\n");
     }
     if (out.wheel != 0) {
@@ -652,7 +651,7 @@ static void process_hid_packet(daemon_state_t *ds, const uint8_t *buf, ssize_t l
     if (rbtn != ds->relay_active_btn) {
         ds->relay_active_btn = rbtn;
         if (rbtn != LG_BTN_NONE) {
-            flush_relay_move(ds, t, true);
+            flush_relay_move(ds);
             emit_relay_button(ds, rbtn);
             ds->relay_btn_press_ms = t;
             ds->relay_btn_last_repeat_ms = t;
@@ -762,9 +761,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        int poll_timeout = ((ds.relay_mode && (ds.relay_pending_dx != 0 || ds.relay_pending_dy != 0)) ||
-                            ds.input_btn_held ||
-                            ds.relay_active_btn != LG_BTN_NONE)
+        int poll_timeout = (ds.input_btn_held || ds.relay_active_btn != LG_BTN_NONE)
                                ? 16
                                : 100;
         int prc = poll(pfds, (nfds_t)nfds, poll_timeout);
@@ -795,18 +792,18 @@ int main(int argc, char **argv) {
                         break;
                     }
                 }
+                if (ds.relay_mode) {
+                    flush_relay_move(&ds);
+                }
             }
         }
 
-        /* Timers: INPUT long-press, relay cursor flush, and repeatable button auto-repeat */
+        /* Timers: INPUT long-press and repeatable button auto-repeat */
         t = now_ms();
         if (ds.webos_enabled && ds.input_btn_held && !ds.input_long_fired &&
             (t - ds.input_press_ms >= 1500)) {
             ds.input_long_fired = true;
             broadcast_line(&ds, "{\"type\":\"relay_action\",\"action\":\"tv_power_off\"}\n");
-        }
-        if (ds.relay_mode) {
-            flush_relay_move(&ds, t, false);
         }
         if (ds.relay_active_btn != LG_BTN_NONE &&
             is_repeatable_relay_button(ds.relay_active_btn) &&
@@ -821,6 +818,8 @@ int main(int argc, char **argv) {
         if (prc > 0 && srv_pfd_idx >= 0 && (pfds[srv_pfd_idx].revents & POLLIN)) {
             int cfd = accept(srv_fd, NULL, NULL);
             if (cfd >= 0) {
+                int nodelay = 1;
+                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                 int fl = fcntl(cfd, F_GETFL, 0);
                 if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
                 bool stored = false;

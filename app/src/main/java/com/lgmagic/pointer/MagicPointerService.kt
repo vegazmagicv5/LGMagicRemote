@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -52,6 +54,13 @@ class MagicPointerService : Service() {
     private var btAutoConnectJob: Job? = null
     private val btReconnectSignal = Channel<Unit>(Channel.CONFLATED)
     private val forceBtReset = AtomicBoolean(false)
+    private val relayTransitionMutex = Mutex()
+
+    @Volatile
+    private var relayTransitionJob: Job? = null
+
+    @Volatile
+    private var desiredRelayMode: Boolean = false
     private var receiverRegistered = false
 
     @Volatile
@@ -100,6 +109,13 @@ class MagicPointerService : Service() {
                 val cur = prefs.load()
                 if (cur.webOsTvMac != mac) {
                     prefs.save(cur.copy(webOsTvMac = mac))
+                }
+            },
+            onAutoInputLearned = { detectedInput ->
+                val cur = prefs.load()
+                if (cur.webOsLastAutoInputId != detectedInput) {
+                    prefs.save(cur.copy(webOsLastAutoInputId = detectedInput))
+                    Log.i(TAG, "Proactively learned X96 HDMI input: $detectedInput")
                 }
             }
         )
@@ -387,6 +403,7 @@ class MagicPointerService : Service() {
             var socket: Socket? = null
             try {
                 socket = Socket()
+                socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress("127.0.0.1", RootDaemonManager.IPC_PORT), 1500)
                 socket.soTimeout = 5000
 
@@ -447,6 +464,13 @@ class MagicPointerService : Service() {
     }
 
     private fun handleDaemonJson(line: String, rootAvailable: Boolean) {
+        if (line.startsWith("{\"type\":\"relay_move\"")) {
+            val move = parseFastRelayMove(line)
+            if (move != null) {
+                webOsClient.sendMove(move.first, move.second, 0)
+                return
+            }
+        }
         try {
             val json = JSONObject(line)
             when (json.optString("type")) {
@@ -477,7 +501,15 @@ class MagicPointerService : Service() {
                 }
                 "relay_mode" -> {
                     val enabled = json.optBoolean("enabled", false)
-                    scope.launch { handleRelayModeChanged(enabled) }
+                    desiredRelayMode = enabled
+                    relayTransitionJob?.cancel()
+                    relayTransitionJob = scope.launch {
+                        relayTransitionMutex.withLock {
+                            if (desiredRelayMode == enabled) {
+                                handleRelayModeChanged(enabled)
+                            }
+                        }
+                    }
                 }
                 "relay_move" -> {
                     webOsClient.sendMove(
@@ -507,6 +539,37 @@ class MagicPointerService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Malformed JSON from daemon: $line", e)
         }
+    }
+
+    private fun parseFastRelayMove(line: String): Pair<Int, Int>? {
+        val dx = parseIntAfterKey(line, "\"dx\":") ?: return null
+        val dy = parseIntAfterKey(line, "\"dy\":") ?: return null
+        return Pair(dx, dy)
+    }
+
+    private fun parseIntAfterKey(line: String, key: String): Int? {
+        val keyIdx = line.indexOf(key)
+        if (keyIdx < 0) return null
+        var i = keyIdx + key.length
+        val len = line.length
+        while (i < len && line[i] == ' ') i++
+        if (i >= len) return null
+        var negative = false
+        if (line[i] == '-') {
+            negative = true
+            i++
+        }
+        var value = 0
+        var hasDigit = false
+        while (i < len) {
+            val c = line[i]
+            if (c < '0' || c > '9') break
+            value = value * 10 + (c - '0')
+            hasDigit = true
+            i++
+        }
+        if (!hasDigit) return null
+        return if (negative) -value else value
     }
 
     private fun handleWebOsConnectIntent(intent: Intent) {
@@ -593,15 +656,20 @@ class MagicPointerService : Service() {
         )
     }
 
+    private suspend fun ensureWebOsConnected(s: PointerSettings, timeoutMs: Long): Boolean {
+        if (webOsClient.isConnected()) return true
+        if (s.webOsTvIp.isBlank() || s.webOsClientKey.isBlank()) return false
+        maybeAutoConnectWebOs(s)
+        webOsClient.triggerReconnectIfNeeded()
+        return webOsClient.awaitConnected(timeoutMs)
+    }
+
     private suspend fun handleRelayModeChanged(enabled: Boolean) {
         val s = prefs.load()
         if (enabled) {
-            if (!webOsClient.isConnected() && s.webOsTvIp.isNotBlank() && s.webOsClientKey.isNotBlank()) {
-                maybeAutoConnectWebOs(s)
-                webOsClient.awaitConnected(2500L)
-            }
-            if (!webOsClient.isConnected()) {
+            if (!ensureWebOsConnected(s, 3500L)) {
                 Log.w(TAG, "Cannot enter webOS relay mode: TV not connected; reverting to X96")
+                desiredRelayMode = false
                 sendCommandAsync("SET relay_mode 0")
                 webOsClient.setRelayModeFlag(false)
                 webOsClient.setLastError("ยังไม่เชื่อมต่อทีวี LG — สลับกลับโหมด X96 อัตโนมัติ")
@@ -617,12 +685,15 @@ class MagicPointerService : Service() {
                 }
             }
 
+            if (desiredRelayMode != true) return
             webOsClient.setRelayModeFlag(true)
             updateNotification("โหมดทีวี LG webOS (${s.webOsTvName.ifBlank { s.webOsTvIp }})")
             webOsClient.openHome()
             webOsClient.showToast("ควบคุมทีวี LG webOS (กดปลั๊กไฟเพื่อกลับ X96)")
-            delay(400L)
-            webOsClient.sendMove(2, 0, 0)
+            delay(350L)
+            if (desiredRelayMode == true) {
+                webOsClient.sendMove(2, 0, 0)
+            }
         } else {
             webOsClient.setRelayModeFlag(false)
             val st = _statusFlow.value
@@ -630,19 +701,25 @@ class MagicPointerService : Service() {
                 if (st.connected) "เชื่อมต่อแล้ว: ${st.deviceName} (แบต ${st.battery}%)"
                 else "รอการเชื่อมต่อ LG Magic Remote ผ่าน Bluetooth..."
             )
-            if (webOsClient.isConnected()) {
-                val targetInput = when {
-                    !s.webOsReturnInputId.equals("auto", ignoreCase = true) && s.webOsReturnInputId.isNotBlank() ->
-                        s.webOsReturnInputId
-                    s.webOsLastAutoInputId.isNotBlank() -> s.webOsLastAutoInputId
-                    else -> {
-                        val inputs = webOsClient.getExternalInputList()
-                        inputs.firstOrNull { it.connected && it.id.startsWith("HDMI", ignoreCase = true) }?.id
-                            ?: "HDMI_1"
-                    }
+            if (!ensureWebOsConnected(s, 4000L)) {
+                Log.w(TAG, "Cannot switch TV input back to X96: webOS TV disconnected")
+                return
+            }
+            val latestPrefs = prefs.load()
+            val targetInput = when {
+                !latestPrefs.webOsReturnInputId.equals("auto", ignoreCase = true) &&
+                    latestPrefs.webOsReturnInputId.isNotBlank() ->
+                    latestPrefs.webOsReturnInputId
+                latestPrefs.webOsLastAutoInputId.isNotBlank() -> latestPrefs.webOsLastAutoInputId
+                else -> {
+                    val inputs = webOsClient.getExternalInputList()
+                    inputs.firstOrNull { it.connected && it.id.startsWith("HDMI", ignoreCase = true) }?.id
+                        ?: "HDMI_1"
                 }
+            }
+            if (desiredRelayMode == false && webOsClient.isConnected()) {
                 webOsClient.switchInput(targetInput)
-                webOsClient.showToast("กลับสู่กล่อง X96 Android TV")
+                webOsClient.showToast("กลับสู่กล่อง X96 Android TV ($targetInput)")
             }
         }
     }

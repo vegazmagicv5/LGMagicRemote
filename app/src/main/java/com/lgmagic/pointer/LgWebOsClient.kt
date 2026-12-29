@@ -8,10 +8,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,6 +31,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
@@ -36,13 +39,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 class LgWebOsClient(
     private val onCredentialsUpdated: (ip: String, clientKey: String, useTls: Boolean) -> Unit,
-    private val onMacLearned: (mac: String) -> Unit
+    private val onMacLearned: (mac: String) -> Unit,
+    private val onAutoInputLearned: (inputId: String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient: OkHttpClient = buildLanOkHttpClient()
@@ -52,7 +58,13 @@ class LgWebOsClient(
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val connectMutex = Mutex()
     private val pointerMutex = Mutex()
-    private val pointerOpening = AtomicBoolean(false)
+    private val autoReconnectEnabled = AtomicBoolean(false)
+    private val reconnectAttempts = AtomicInteger(0)
+
+    private val pendingMoveDx = AtomicInteger(0)
+    private val pendingMoveDy = AtomicInteger(0)
+    private val moveSignal = Channel<Unit>(Channel.CONFLATED)
+    private val pointerSenderJob: Job = scope.launch { runPointerSenderLoop() }
 
     @Volatile
     private var controlWs: WebSocket? = null
@@ -76,16 +88,22 @@ class LgWebOsClient(
     private var currentPairingMode: WebOsPairingMode = WebOsPairingMode.PIN
 
     @Volatile
+    private var currentReturnInputId: String = "auto"
+
+    @Volatile
+    private var currentTvMac: String = ""
+
+    @Volatile
     private var registerRequestId: String = ""
 
     @Volatile
     private var activeConnectJob: Job? = null
 
     @Volatile
-    private var connectedDeferred: CompletableDeferred<Boolean>? = null
+    private var reconnectJob: Job? = null
 
     @Volatile
-    private var pointerDeferred: CompletableDeferred<Boolean>? = null
+    private var connectedDeferred: CompletableDeferred<Boolean>? = null
 
     private val _statusFlow = MutableStateFlow(WebOsStatus())
     val statusFlow: StateFlow<WebOsStatus> = _statusFlow.asStateFlow()
@@ -144,48 +162,122 @@ class LgWebOsClient(
         }
 
         val effectiveKey = if (forceRepair) "" else clientKey.trim()
+        autoReconnectEnabled.set(effectiveKey.isNotBlank())
+        reconnectJob?.cancel()
         activeConnectJob?.cancel()
+
+        // Create deferred synchronously so awaitConnected() never observes a stale completed deferred
+        val overallDef = CompletableDeferred<Boolean>()
+        connectedDeferred = overallDef
+
         activeConnectJob = scope.launch {
-            connectMutex.withLock {
-                closeSocketsOnly()
-                currentIp = trimmedIp
-                currentName = tvName.ifBlank { "LG webOS TV" }
-                currentClientKey = effectiveKey
-                currentUseTls = useTlsPreferred
-                currentPairingMode = pairingMode
+            var succeeded = false
+            try {
+                connectMutex.withLock {
+                    closeSocketsOnly()
+                    currentIp = trimmedIp
+                    currentName = tvName.ifBlank { "LG webOS TV" }
+                    currentClientKey = effectiveKey
+                    currentUseTls = useTlsPreferred
+                    currentPairingMode = pairingMode
+                    currentReturnInputId = returnInputId.ifBlank { "auto" }
+                    currentTvMac = tvMac
 
-                _statusFlow.value = _statusFlow.value.copy(
-                    state = WebOsConnectionState.CONNECTING,
-                    tvIp = trimmedIp,
-                    tvName = currentName,
-                    returnInputId = returnInputId.ifBlank { "auto" },
-                    tvMac = tvMac,
-                    pointerReady = false,
-                    lastError = ""
-                )
+                    _statusFlow.value = _statusFlow.value.copy(
+                        state = WebOsConnectionState.CONNECTING,
+                        tvIp = trimmedIp,
+                        tvName = currentName,
+                        returnInputId = currentReturnInputId,
+                        tvMac = currentTvMac,
+                        pointerReady = false,
+                        lastError = ""
+                    )
 
-                val schemes = if (useTlsPreferred) listOf(true, false) else listOf(false, true)
-                var lastErr = "เชื่อมต่อทีวี LG ($trimmedIp) ไม่สำเร็จ"
+                    val schemes = if (useTlsPreferred) listOf(true, false) else listOf(false, true)
+                    var lastErr = "เชื่อมต่อทีวี LG ($trimmedIp) ไม่สำเร็จ"
 
-                for (tryTls in schemes) {
-                    val result = attemptOpenAndRegister(trimmedIp, tryTls, effectiveKey, pairingMode)
-                    if (result.first) {
-                        currentUseTls = tryTls
-                        return@withLock
+                    for (tryTls in schemes) {
+                        val result = attemptOpenAndRegister(trimmedIp, tryTls, effectiveKey, pairingMode, overallDef)
+                        if (result.first) {
+                            currentUseTls = tryTls
+                            succeeded = true
+                            return@withLock
+                        }
+                        lastErr = result.second
+                        // Do not fall back to ws:// if the TV explicitly rejected pairing/key
+                        if (lastErr.contains("ปฏิเสธ") || lastErr.contains("403") || lastErr.contains("rejected", ignoreCase = true)) {
+                            autoReconnectEnabled.set(false)
+                            break
+                        }
                     }
-                    lastErr = result.second
-                    // Do not fall back to ws:// if the TV explicitly rejected pairing/key
-                    if (lastErr.contains("ปฏิเสธ") || lastErr.contains("403") || lastErr.contains("rejected", ignoreCase = true)) {
-                        break
+
+                    _statusFlow.value = _statusFlow.value.copy(
+                        state = WebOsConnectionState.ERROR,
+                        pointerReady = false,
+                        lastError = lastErr
+                    )
+                    if (autoReconnectEnabled.get() && effectiveKey.isNotBlank()) {
+                        scheduleAutoReconnect()
                     }
                 }
-
-                _statusFlow.value = _statusFlow.value.copy(
-                    state = WebOsConnectionState.ERROR,
-                    pointerReady = false,
-                    lastError = lastErr
-                )
+            } finally {
+                if (!overallDef.isCompleted && !succeeded) {
+                    overallDef.complete(false)
+                }
             }
+        }
+    }
+
+    fun triggerReconnectIfNeeded() {
+        if (!autoReconnectEnabled.get()) return
+        if (isConnected()) return
+        if (activeConnectJob?.isActive == true) return
+        val ip = currentIp
+        val key = currentClientKey
+        if (ip.isBlank() || key.isBlank()) return
+        reconnectJob?.cancel()
+        Log.i(TAG, "Immediate reconnect triggered for LG webOS TV ($ip)")
+        connect(
+            ip = ip,
+            tvName = currentName,
+            clientKey = key,
+            useTlsPreferred = currentUseTls,
+            pairingMode = WebOsPairingMode.PROMPT,
+            returnInputId = currentReturnInputId,
+            tvMac = currentTvMac,
+            forceRepair = false
+        )
+    }
+
+    private fun scheduleAutoReconnect() {
+        if (!autoReconnectEnabled.get()) return
+        val ip = currentIp
+        val key = currentClientKey
+        if (ip.isBlank() || key.isBlank()) return
+        if (isConnected()) return
+
+        reconnectJob?.cancel()
+        val attempt = reconnectAttempts.incrementAndGet()
+        val delayMs = when {
+            attempt <= 1 -> 1200L
+            attempt == 2 -> 2500L
+            attempt == 3 -> 5000L
+            else -> 10000L
+        }
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (!autoReconnectEnabled.get() || isConnected()) return@launch
+            Log.i(TAG, "Auto-reconnecting LG webOS TV ($ip, attempt=$attempt)")
+            connect(
+                ip = ip,
+                tvName = currentName,
+                clientKey = key,
+                useTlsPreferred = currentUseTls,
+                pairingMode = WebOsPairingMode.PROMPT,
+                returnInputId = currentReturnInputId,
+                tvMac = currentTvMac,
+                forceRepair = false
+            )
         }
     }
 
@@ -193,13 +285,13 @@ class LgWebOsClient(
         ip: String,
         useTls: Boolean,
         clientKey: String,
-        pairingMode: WebOsPairingMode
+        pairingMode: WebOsPairingMode,
+        overallDef: CompletableDeferred<Boolean>
     ): Pair<Boolean, String> {
         val url = if (useTls) "wss://$ip:3001/" else "ws://$ip:3000/"
         val sid = sessionSeq.incrementAndGet()
         val opened = CompletableDeferred<Pair<Boolean, String>>()
         val regComplete = CompletableDeferred<Boolean>()
-        connectedDeferred = regComplete
 
         val req = Request.Builder().url(url).build()
         val listener = object : WebSocketListener() {
@@ -215,7 +307,7 @@ class LgWebOsClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (sessionSeq.get() != sid) return
-                handleControlMessage(text, useTls, regComplete)
+                handleControlMessage(text, useTls, regComplete, overallDef)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -238,6 +330,9 @@ class LgWebOsClient(
                             pointerReady = false,
                             lastError = "หลุดการเชื่อมต่อทีวี ($detail)"
                         )
+                        if (autoReconnectEnabled.get() && currentClientKey.isNotBlank()) {
+                            scheduleAutoReconnect()
+                        }
                     }
                 }
             }
@@ -258,6 +353,9 @@ class LgWebOsClient(
                             state = WebOsConnectionState.DISCONNECTED,
                             pointerReady = false
                         )
+                        if (autoReconnectEnabled.get() && currentClientKey.isNotBlank()) {
+                            scheduleAutoReconnect()
+                        }
                     }
                 }
             }
@@ -348,7 +446,8 @@ class LgWebOsClient(
     private fun handleControlMessage(
         text: String,
         useTls: Boolean,
-        regComplete: CompletableDeferred<Boolean>
+        regComplete: CompletableDeferred<Boolean>,
+        overallDef: CompletableDeferred<Boolean>
     ) {
         val json = try {
             JSONObject(text)
@@ -366,7 +465,9 @@ class LgWebOsClient(
                 val newKey = payload?.optString("client-key").orEmpty().ifBlank { currentClientKey }
                 currentClientKey = newKey
                 currentUseTls = useTls
+                reconnectAttempts.set(0)
                 if (newKey.isNotBlank()) {
+                    autoReconnectEnabled.set(true)
                     onCredentialsUpdated(currentIp, newKey, useTls)
                 }
                 _statusFlow.value = _statusFlow.value.copy(
@@ -374,10 +475,18 @@ class LgWebOsClient(
                     lastError = ""
                 )
                 if (!regComplete.isCompleted) regComplete.complete(true)
+                if (!overallDef.isCompleted) overallDef.complete(true)
                 Log.i(TAG, "LG webOS registered successfully at $currentIp (tls=$useTls)")
                 scope.launch {
-                    openPointerSocket()
+                    openPointerSocket(forceRefresh = false)
                     learnTvMacAddress()
+                    if (!_statusFlow.value.relayMode) {
+                        val fgApp = getForegroundAppId()
+                        val detected = appIdToInputId(fgApp)
+                        if (detected != null) {
+                            onAutoInputLearned(detected)
+                        }
+                    }
                 }
             }
 
@@ -417,6 +526,7 @@ class LgWebOsClient(
                         lastError = hint
                     )
                     if (!regComplete.isCompleted) regComplete.complete(false)
+                    if (!overallDef.isCompleted) overallDef.complete(false)
                 }
                 pendingRequests.remove(id)?.complete(json)
             }
@@ -446,75 +556,120 @@ class LgWebOsClient(
         return false
     }
 
-    suspend fun awaitPointerSocket(timeoutMs: Long = 2000L): Boolean {
-        if (pointerWs != null && _statusFlow.value.pointerReady) return true
+    suspend fun awaitPointerSocket(timeoutMs: Long = 2500L, forceRefresh: Boolean = false): Boolean {
+        if (!forceRefresh && pointerWs != null && _statusFlow.value.pointerReady) return true
         if (!isConnected()) return false
-        scope.launch { openPointerSocket() }
-        val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < timeoutMs) {
-            if (pointerWs != null && _statusFlow.value.pointerReady) return true
-            delay(50L)
-        }
-        return pointerWs != null
+        return withTimeoutOrNull(timeoutMs) { openPointerSocket(forceRefresh) } == true
     }
 
-    private suspend fun openPointerSocket(): Boolean = pointerMutex.withLock {
-        if (pointerWs != null && _statusFlow.value.pointerReady) return@withLock true
+    private suspend fun openPointerSocket(forceRefresh: Boolean = false): Boolean = pointerMutex.withLock {
+        if (!forceRefresh && pointerWs != null && _statusFlow.value.pointerReady) return@withLock true
         if (!isConnected()) return@withLock false
-        if (!pointerOpening.compareAndSet(false, true)) return@withLock false
-
-        try {
-            val resp = requestJson("ssap://com.webos.service.networkinput/getPointerInputSocket", null, 3500L)
-            val socketPath = resp?.optJSONObject("payload")?.optString("socketPath").orEmpty()
-            if (socketPath.isBlank()) {
-                val err = resp?.optString("error").orEmpty()
-                Log.w(TAG, "getPointerInputSocket failed: $err")
-                if (err.contains("401")) {
-                    _statusFlow.value = _statusFlow.value.copy(
-                        lastError = "สิทธิ์ควบคุมเมาส์/ปุ่มถูกปฏิเสธ (401) กรุณาลองจับคู่ใหม่"
-                    )
-                }
-                return@withLock false
-            }
-
+        if (forceRefresh) {
             closePointerSocketOnly()
-            val ready = CompletableDeferred<Boolean>()
-            pointerDeferred = ready
-            val wsRef = httpClient.newWebSocket(
-                Request.Builder().url(socketPath).build(),
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        pointerWs = webSocket
-                        _statusFlow.value = _statusFlow.value.copy(pointerReady = true)
-                        if (!ready.isCompleted) ready.complete(true)
-                        Log.i(TAG, "Pointer input socket connected")
-                    }
+        }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        Log.w(TAG, "Pointer WS failure: ${t.message}")
-                        if (pointerWs === webSocket) {
-                            pointerWs = null
-                            _statusFlow.value = _statusFlow.value.copy(pointerReady = false)
-                        }
-                        if (!ready.isCompleted) ready.complete(false)
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (pointerWs === webSocket) {
-                            pointerWs = null
-                            _statusFlow.value = _statusFlow.value.copy(pointerReady = false)
-                        }
-                        if (!ready.isCompleted) ready.complete(false)
-                    }
-                }
-            )
-            val ok = withTimeoutOrNull(3000L) { ready.await() } == true
-            if (!ok) {
-                wsRef.cancel()
+        val resp = requestJson("ssap://com.webos.service.networkinput/getPointerInputSocket", null, 3500L)
+        val socketPath = resp?.optJSONObject("payload")?.optString("socketPath").orEmpty()
+        if (socketPath.isBlank()) {
+            val err = resp?.optString("error").orEmpty()
+            Log.w(TAG, "getPointerInputSocket failed: $err")
+            if (err.contains("401")) {
+                _statusFlow.value = _statusFlow.value.copy(
+                    lastError = "สิทธิ์ควบคุมเมาส์/ปุ่มถูกปฏิเสธ (401) กรุณาลองจับคู่ใหม่"
+                )
             }
-            ok
-        } finally {
-            pointerOpening.set(false)
+            return@withLock false
+        }
+
+        closePointerSocketOnly()
+        val ready = CompletableDeferred<Boolean>()
+        val wsRef = httpClient.newWebSocket(
+            Request.Builder().url(socketPath).build(),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    pointerWs = webSocket
+                    _statusFlow.value = _statusFlow.value.copy(pointerReady = true)
+                    if (!ready.isCompleted) ready.complete(true)
+                    Log.i(TAG, "Pointer input socket connected")
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Log.w(TAG, "Pointer WS failure: ${t.message}")
+                    if (pointerWs === webSocket) {
+                        pointerWs = null
+                        _statusFlow.value = _statusFlow.value.copy(pointerReady = false)
+                    }
+                    if (!ready.isCompleted) ready.complete(false)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (pointerWs === webSocket) {
+                        pointerWs = null
+                        _statusFlow.value = _statusFlow.value.copy(pointerReady = false)
+                    }
+                    if (!ready.isCompleted) ready.complete(false)
+                }
+            }
+        )
+        val ok = withTimeoutOrNull(3000L) { ready.await() } == true
+        if (!ok) {
+            wsRef.cancel()
+        }
+        ok
+    }
+
+    private suspend fun runPointerSenderLoop() {
+        while (scope.isActive) {
+            moveSignal.receive()
+            while (scope.isActive) {
+                if (pendingMoveDx.get() == 0 && pendingMoveDy.get() == 0) break
+
+                if (!isConnected()) {
+                    triggerReconnectIfNeeded()
+                    pendingMoveDx.set(0)
+                    pendingMoveDy.set(0)
+                    break
+                }
+
+                val ws = pointerWs ?: run {
+                    if (openPointerSocket(forceRefresh = false)) pointerWs else null
+                }
+                if (ws == null) {
+                    pendingMoveDx.set(0)
+                    pendingMoveDy.set(0)
+                    break
+                }
+
+                // Coalesce deltas while Wi-Fi send queue is backed up instead of stacking stale frames
+                var waits = 0
+                while (ws.queueSize() > 512L && waits < 6) {
+                    delay(4L)
+                    waits++
+                }
+
+                val dx = pendingMoveDx.getAndSet(0)
+                val dy = pendingMoveDy.getAndSet(0)
+                if (dx == 0 && dy == 0) break
+
+                val frame = "type:move\ndx:$dx\ndy:$dy\ndown:0\n\n"
+                if (!ws.send(frame)) {
+                    closePointerSocketOnly()
+                    if (openPointerSocket(forceRefresh = true)) {
+                        pointerWs?.send(frame)
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private fun flushPendingMoveImmediate() {
+        val ws = pointerWs ?: return
+        val dx = pendingMoveDx.getAndSet(0)
+        val dy = pendingMoveDy.getAndSet(0)
+        if (dx != 0 || dy != 0) {
+            ws.send("type:move\ndx:$dx\ndy:$dy\ndown:0\n\n")
         }
     }
 
@@ -545,11 +700,7 @@ class LgWebOsClient(
             put("id", id)
             put("type", "request")
             put("uri", uri)
-            if (payload != null) {
-                put("payload", payload)
-            } else {
-                put("payload", JSONObject())
-            }
+            put("payload", payload ?: JSONObject())
         }
         if (!ws.send(msg.toString())) {
             pendingRequests.remove(id)
@@ -576,50 +727,63 @@ class LgWebOsClient(
 
     fun sendMove(dx: Int, dy: Int, down: Int = 0) {
         if (dx == 0 && dy == 0) return
-        val ws = pointerWs
-        if (ws != null) {
+        // Drag-move with button down is reserved for future use; keep down=0 coalescing lock-free
+        if (down != 0) {
+            val ws = pointerWs ?: return
+            flushPendingMoveImmediate()
             ws.send("type:move\ndx:$dx\ndy:$dy\ndown:$down\n\n")
-        } else if (isConnected()) {
-            scope.launch { openPointerSocket() }
+            return
         }
+        pendingMoveDx.addAndGet(dx)
+        pendingMoveDy.addAndGet(dy)
+        moveSignal.trySend(Unit)
     }
 
     fun sendClick() {
+        flushPendingMoveImmediate()
+        if (!isConnected()) {
+            triggerReconnectIfNeeded()
+            return
+        }
         val ws = pointerWs
-        if (ws != null) {
-            ws.send("type:click\n\n")
-        } else if (isConnected()) {
-            scope.launch {
-                if (openPointerSocket()) {
-                    pointerWs?.send("type:click\n\n")
-                }
+        if (ws != null && ws.send("type:click\n\n")) return
+        scope.launch {
+            if (openPointerSocket(forceRefresh = true)) {
+                pointerWs?.send("type:click\n\n")
             }
         }
     }
 
     fun sendScroll(wheelDelta: Int) {
         if (wheelDelta == 0) return
+        if (!isConnected()) {
+            triggerReconnectIfNeeded()
+            return
+        }
         val dy = wheelDelta * 5
         val ws = pointerWs
-        if (ws != null) {
-            ws.send("type:scroll\ndx:0\ndy:$dy\n\n")
-        } else if (isConnected()) {
-            scope.launch {
-                if (openPointerSocket()) {
-                    pointerWs?.send("type:scroll\ndx:0\ndy:$dy\n\n")
-                }
+        if (ws != null && ws.send("type:scroll\ndx:0\ndy:$dy\n\n")) return
+        scope.launch {
+            if (openPointerSocket(forceRefresh = true)) {
+                pointerWs?.send("type:scroll\ndx:0\ndy:$dy\n\n")
             }
         }
     }
 
     fun sendPointerButton(name: String): Boolean {
-        val ws = pointerWs ?: run {
-            if (isConnected()) {
-                scope.launch { openPointerSocket() }
-            }
+        flushPendingMoveImmediate()
+        if (!isConnected()) {
+            triggerReconnectIfNeeded()
             return false
         }
-        return ws.send("type:button\nname:$name\n\n")
+        val ws = pointerWs
+        if (ws != null && ws.send("type:button\nname:$name\n\n")) return true
+        scope.launch {
+            if (openPointerSocket(forceRefresh = true)) {
+                pointerWs?.send("type:button\nname:$name\n\n")
+            }
+        }
+        return false
     }
 
     fun handleDaemonButton(buttonName: String) {
@@ -668,9 +832,12 @@ class LgWebOsClient(
     }
 
     suspend fun openHome() {
-        awaitPointerSocket(1200L)
+        awaitPointerSocket(1800L, forceRefresh = false)
         if (!sendPointerButton("HOME")) {
-            fireAndForget("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.home"))
+            awaitPointerSocket(1800L, forceRefresh = true)
+            if (!sendPointerButton("HOME")) {
+                fireAndForget("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.home"))
+            }
         }
     }
 
@@ -701,13 +868,26 @@ class LgWebOsClient(
 
     suspend fun switchInput(inputId: String) {
         val target = inputId.trim().ifBlank { "HDMI_1" }
-        val resp = requestJson("ssap://tv/switchInput", JSONObject().put("inputId", target), 3000L)
-        val ok = resp?.optJSONObject("payload")?.optBoolean("returnValue", false) == true
-        if (!ok) {
-            val match = HDMI_INPUT_REGEX.find(target)
-            if (match != null) {
-                val appId = "com.webos.app.hdmi${match.groupValues[1]}"
-                fireAndForget("ssap://system.launcher/launch", JSONObject().put("id", appId))
+        val match = HDMI_INPUT_REGEX.find(target)
+        val hdmiNum = match?.groupValues?.get(1)
+        val expectedAppId = hdmiNum?.let { "com.webos.app.hdmi$it" }
+        val normalizedInputId = hdmiNum?.let { "HDMI_$it" } ?: target
+
+        // Step A: Launch HDMI app directly first so full-screen Home/apps are dismissed reliably
+        if (expectedAppId != null) {
+            requestJson("ssap://system.launcher/launch", JSONObject().put("id", expectedAppId), 2000L)
+        }
+        // Step B: Also call switchInput for older webOS firmware compatibility
+        requestJson("ssap://tv/switchInput", JSONObject().put("inputId", normalizedInputId), 2000L)
+
+        // Step C: Verify foreground app and retry once if Home animation superseded the switch
+        if (expectedAppId != null) {
+            delay(350L)
+            val fg = getForegroundAppId()
+            if (fg != null && !fg.equals(expectedAppId, ignoreCase = true)) {
+                Log.i(TAG, "Foreground app is still $fg after switching; retrying launch of $expectedAppId")
+                sendPointerButton("EXIT")
+                fireAndForget("ssap://system.launcher/launch", JSONObject().put("id", expectedAppId))
             }
         }
     }
@@ -722,7 +902,11 @@ class LgWebOsClient(
     }
 
     fun disconnect(clearError: Boolean = true) {
+        autoReconnectEnabled.set(false)
+        reconnectJob?.cancel()
         activeConnectJob?.cancel()
+        pendingMoveDx.set(0)
+        pendingMoveDy.set(0)
         sessionSeq.incrementAndGet()
         closeSocketsOnly()
         val cur = _statusFlow.value
@@ -735,6 +919,7 @@ class LgWebOsClient(
 
     fun destroy() {
         disconnect(clearError = true)
+        pointerSenderJob.cancel()
         scope.cancel()
         httpClient.dispatcher.executorService.shutdown()
         httpClient.connectionPool.evictAll()
@@ -763,6 +948,50 @@ class LgWebOsClient(
         }
     }
 
+    private class TcpNoDelaySocketFactory(
+        private val delegate: SocketFactory
+    ) : SocketFactory() {
+        private fun configure(socket: Socket): Socket {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            return socket
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+        override fun createSocket(host: String, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            configure(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
+    private class TcpNoDelaySslSocketFactory(
+        private val delegate: SSLSocketFactory
+    ) : SSLSocketFactory() {
+        private fun configure(socket: Socket): Socket {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            return socket
+        }
+
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+            configure(delegate.createSocket(s, host, port, autoClose))
+        override fun createSocket(host: String, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            configure(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     companion object {
         private const val TAG = "LgWebOsClient"
         private val HDMI_INPUT_REGEX = Regex("HDMI[_\\s-]?(\\d+)", RegexOption.IGNORE_CASE)
@@ -787,7 +1016,11 @@ class LgWebOsClient(
                 init(null, trustAll, SecureRandom())
             }
             return OkHttpClient.Builder()
-                .sslSocketFactory(sslContext.socketFactory, trustAll[0] as X509TrustManager)
+                .socketFactory(TcpNoDelaySocketFactory(SocketFactory.getDefault()))
+                .sslSocketFactory(
+                    TcpNoDelaySslSocketFactory(sslContext.socketFactory),
+                    trustAll[0] as X509TrustManager
+                )
                 .hostnameVerifier { _, _ -> true }
                 .connectTimeout(4, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
